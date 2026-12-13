@@ -7,7 +7,12 @@ const port = process.env.PORT || 3000;
 
 app.use(express.urlencoded({ extended: true }));
 
-const ADMIN_PIN = '1472';
+const ADMIN_PIN = process.env.ADMIN_PIN;
+if (!ADMIN_PIN) console.error('ADMIN_PIN が未設定です。Render の環境変数に設定してください。');
+
+let botState = 'stopped';
+let botLastError = '';
+let loginPromise = null;
 
 // 統計データ管理
 let stats = {
@@ -51,7 +56,7 @@ app.get('/ping', (req, res) => {
 
 // 統計API
 app.get('/api/stats', (req, res) => {
-    if (req.query.pin !== ADMIN_PIN) {
+    if (!ADMIN_PIN || req.query.pin !== ADMIN_PIN) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
 
@@ -62,9 +67,9 @@ app.get('/api/stats', (req, res) => {
     const minutes = Math.floor((uptimeSeconds % 3600) / 60);
     const seconds = uptimeSeconds % 60;
 
-    const ping = client.ws ? client.ws.ping : 0;
-    const guildCount = client.guilds ? client.guilds.cache.size : 0;
-    const userCount = client.guilds
+    const ping = client.isReady() ? client.ws.ping : 0;
+    const guildCount = client.isReady() ? client.guilds.cache.size : 0;
+    const userCount = client.isReady()
         ? client.guilds.cache.reduce((acc, g) => acc + g.memberCount, 0)
         : 0;
 
@@ -76,6 +81,9 @@ app.get('/api/stats', (req, res) => {
     };
 
     res.json({
+        botState,
+        discordConnected: client.isReady(),
+        botLastError,
         onlineStatusLabel: statusNameMap[currentOnlineStatus] || '🟢 オンライン',
         activityText: currentActivityText,
         ping,
@@ -125,10 +133,10 @@ app.get('/', (req, res) => {
 });
 
 // 管理パネル本体
-app.post('/admin', (req, res) => {
+app.post('/admin', async (req, res) => {
     const { pin, newActivity, newOnlineStatus } = req.body;
 
-    if (pin !== ADMIN_PIN) {
+    if (!ADMIN_PIN || pin !== ADMIN_PIN) {
         return res.status(401).send(`
             <!DOCTYPE html>
             <html lang="ja">
@@ -139,6 +147,17 @@ app.post('/admin', (req, res) => {
             </body>
             </html>
         `);
+    }
+
+    const action = req.body.action;
+    if (action === 'bot-start') {
+        try { await startBot(); }
+        catch (error) {
+            botLastError = error.message || String(error);
+            console.error('Bot起動エラー:', botLastError);
+        }
+    } else if (action === 'bot-stop') {
+        await stopBot();
     }
 
     if (newActivity && newActivity.trim().length > 0) {
@@ -188,6 +207,28 @@ app.post('/admin', (req, res) => {
                 <span class="live-badge">⚡ 1秒自動更新中</span>
             </h1>
             
+            <div class="card">
+                <h3>🤖 Bot 起動・停止管理</h3>
+                <div class="grid">
+                    <div class="stat"><strong>Botプロセス状態</strong><span id="botState">確認中...</span></div>
+                    <div class="stat"><strong>Discord接続状態</strong><span id="discordConnected">確認中...</span></div>
+                </div>
+                <div class="btn-group">
+                    <form action="/admin" method="POST" style="flex:1;">
+                        <input type="hidden" name="pin" value="${ADMIN_PIN}">
+                        <input type="hidden" name="action" value="bot-start">
+                        <button type="submit" class="btn-normal">▶ Bot起動</button>
+                    </form>
+                    <form action="/admin" method="POST" style="flex:1;">
+                        <input type="hidden" name="pin" value="${ADMIN_PIN}">
+                        <input type="hidden" name="action" value="bot-stop">
+                        <button type="submit" class="btn-stop">■ Bot停止</button>
+                    </form>
+                </div>
+                <p id="botLastError" style="color:#ff7777;white-space:pre-wrap;"></p>
+                <small style="color:#aaa;">Botを停止しても、このWeb管理パネルは起動したままです。</small>
+            </div>
+
             <div class="card">
                 <h3>📊 基本ステータス</h3>
                 <div class="grid">
@@ -245,8 +286,14 @@ app.post('/admin', (req, res) => {
                         
                         for (const key in data) {
                             const el = document.getElementById(key);
-                            if (el && key !== 'logs') el.textContent = data[key];
+                            if (el && key !== 'logs' && key !== 'discordConnected') el.textContent = data[key];
                         }
+                        const connected = document.getElementById('discordConnected');
+                        if (connected) connected.textContent = data.discordConnected ? '🟢 接続中' : '⚫ 未接続';
+                        const state = document.getElementById('botState');
+                        if (state) state.textContent = data.botState === 'running' ? '🟢 起動中' : (data.botState === 'starting' ? '🟡 起動処理中' : '⚫ 停止中');
+                        const error = document.getElementById('botLastError');
+                        if (error) error.textContent = data.botLastError ? '起動エラー: ' + data.botLastError : '';
                         const logBox = document.getElementById('logs');
                         if (logBox && data.logs) {
                             logBox.textContent = data.logs;
@@ -350,7 +397,9 @@ const commands = [
         )
 ].map(cmd => cmd.toJSON());
 
-client.once('ready', async () => {
+client.on('ready', async () => {
+    botState = 'running';
+    botLastError = '';
     console.log(`${client.user.tag} がスマホモードでログインしたぜ！`);
 
     client.user.setPresence({
@@ -376,7 +425,7 @@ client.on('guildCreate', guild => {
 });
 
 client.on('interactionCreate', async interaction => {
-    if (!interaction.isChatInputCommand()) return;
+    if (!interaction.isChatInputCommand() || !client.isReady()) return;
 
     stats.totalCommandsExecuted++;
     const { commandName, channelId } = interaction;
@@ -461,7 +510,7 @@ client.on('interactionCreate', async interaction => {
 
 // メッセージ受信時の自動ランダム返信処理（挨拶を必ず先頭につける）
 client.on('messageCreate', async message => {
-    if (message.author.bot || !message.guild) return;
+    if (!client.isReady() || message.author.bot || !message.guild) return;
 
     stats.totalReceivedMessages++;
 
@@ -516,4 +565,29 @@ client.on('messageCreate', async message => {
     }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+async function startBot() {
+    if (!process.env.DISCORD_TOKEN) throw new Error('DISCORD_TOKEN が Render の環境変数に設定されていません。');
+    if (client.isReady()) { botState = 'running'; return; }
+    if (loginPromise) return loginPromise;
+    botState = 'starting';
+    botLastError = '';
+    loginPromise = client.login(process.env.DISCORD_TOKEN)
+        .then(() => { botState = 'running'; })
+        .catch(error => {
+            botState = 'stopped';
+            botLastError = error.message || String(error);
+            throw error;
+        })
+        .finally(() => { loginPromise = null; });
+    return loginPromise;
+}
+
+async function stopBot() {
+    try { client.destroy(); }
+    catch (error) { console.error('Bot停止エラー:', error); }
+    loginPromise = null;
+    botState = 'stopped';
+    console.log('管理パネルからBotを停止しました。Web管理パネルは稼働を継続します。');
+}
+
+startBot().catch(error => console.error('初回Bot起動エラー:', error.message || error));
