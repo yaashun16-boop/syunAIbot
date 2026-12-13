@@ -1,7 +1,7 @@
-
 const {
     Client,
     GatewayIntentBits,
+    Options,
     REST,
     Routes,
     SlashCommandBuilder,
@@ -15,6 +15,8 @@ const messages = require('./messages');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+// コマンドを更新したいときだけ REGISTER_COMMANDS=true にすると起動が速くなります
+const REGISTER_COMMANDS = process.env.REGISTER_COMMANDS === 'true';
 
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
@@ -48,7 +50,19 @@ const client = new Client({
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent
-    ]
+    ],
+    // 起動とメモリを軽くするため不要なキャッシュを最小化
+    makeCache: Options.cacheWithLimits({
+        ...Options.DefaultMakeCacheSettings,
+        MessageManager: 50,
+        ReactionManager: 0,
+        GuildEmojiManager: 0,
+        GuildStickerManager: 0,
+        GuildScheduledEventManager: 0,
+        StageInstanceManager: 0,
+        VoiceStateManager: 0,
+        PresenceManager: 0
+    })
 });
 
 let botState = 'stopped';
@@ -56,6 +70,7 @@ let botLastError = '';
 let botStartedAt = null;
 let loginPromise = null;
 let stopRequested = false;
+let hasRegisteredCommandsOnce = false;
 
 let currentActivityText = 'みんなとおしゃべり中☆';
 let currentActivityType = ActivityType.Playing;
@@ -310,6 +325,16 @@ const commands = [
         )
 ].map(command => command.toJSON());
 
+async function registerSlashCommands(botUserId) {
+    const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
+    await rest.put(
+        Routes.applicationCommands(botUserId),
+        { body: commands }
+    );
+    hasRegisteredCommandsOnce = true;
+    console.log('スラッシュコマンド登録完了！');
+}
+
 // ======================================
 // Bot起動
 // ======================================
@@ -390,7 +415,7 @@ async function stopBot() {
 // Discord Ready
 // ======================================
 
-client.on('ready', async () => {
+client.on('clientReady', async () => {
     if (stopRequested) {
         client.destroy();
         botStartedAt = null;
@@ -412,20 +437,17 @@ client.on('ready', async () => {
         status: currentOnlineStatus
     });
 
-    const rest = new REST({ version: '10' })
-        .setToken(DISCORD_TOKEN);
-
-    try {
-        await rest.put(
-            Routes.applicationCommands(client.user.id),
-            { body: commands }
-        );
-
-        console.log('スラッシュコマンド登録完了！');
-
-    } catch (error) {
-        console.error('コマンド登録エラー:', error);
+    // 初回起動時または REGISTER_COMMANDS=true のときだけコマンド登録を実行
+    if (REGISTER_COMMANDS || !hasRegisteredCommandsOnce) {
+        registerSlashCommands(client.user.id).catch(error => {
+            console.error('コマンド登録エラー:', error);
+        });
     }
+});
+
+// 互換性のため旧イベント名でも発火できるようにする
+client.on('ready', () => {
+    client.emit('clientReady');
 });
 
 client.on('guildCreate', guild => {
@@ -1206,10 +1228,6 @@ app.get('/ping', (req, res) => {
     res.status(200).send('OK');
 });
 
-app.listen(PORT, () => {
-    console.log(`Webサーバー起動: ${PORT}`);
-});
-
 // ======================================
 // Discord接続エラー
 // ======================================
@@ -1228,8 +1246,12 @@ client.on('shardDisconnect', () => {
 });
 
 // ======================================
-// Bot自動起動
+// サーバー & Bot自動起動
 // ======================================
+
+app.listen(PORT, () => {
+    console.log(`Webサーバー起動: ${PORT}`);
+});
 
 startBot().catch(error => {
     console.error('Bot起動エラー:', error);
