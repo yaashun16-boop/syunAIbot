@@ -10,36 +10,46 @@ const {
 } = require('discord.js');
 
 const express = require('express');
+const crypto = require('crypto');
 const messages = require('./messages');
 
 const app = express();
 const port = process.env.PORT || 3000;
 
 app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
 
-// ==============================
+// ======================================
 // 環境変数
-// ==============================
+// ======================================
 
 const ADMIN_PIN = process.env.ADMIN_PIN;
+const SESSION_SECRET = process.env.SESSION_SECRET;
+const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 
 if (!ADMIN_PIN) {
     console.error('ADMIN_PIN が設定されていません。');
 }
 
-// ==============================
-// Bot状態管理
-// ==============================
+if (!SESSION_SECRET) {
+    throw new Error('SESSION_SECRET が設定されていません。');
+}
 
-let client = null;
+// ======================================
+// Bot管理用変数
+// ======================================
+
 let botState = 'stopped';
 let botLastError = '';
 let loginPromise = null;
 let stopRequested = false;
+let botStartedAt = null;
 
-// ==============================
-// 統計
-// ==============================
+let currentActivityText = 'みんなとおしゃべり中☆';
+let currentOnlineStatus = 'online';
+let currentActivityType = ActivityType.Playing;
+
+const channelSettings = new Map();
 
 const stats = {
     totalSentMessages: 0,
@@ -49,31 +59,29 @@ const stats = {
     startTime: Date.now()
 };
 
-const channelSettings = new Map();
-
-let currentActivityText = 'みんなとおしゃべり中☆';
-let currentOnlineStatus = 'online';
-let currentActivityType = ActivityType.Playing;
-
-// ==============================
+// ======================================
 // ログ管理
-// ==============================
+// ======================================
 
 const consoleLogs = [];
-
 const originalLog = console.log;
 const originalError = console.error;
 
 function captureLog(type, args) {
     const time = new Date().toLocaleTimeString('ja-JP');
 
-    const text = args.map(arg =>
-        typeof arg === 'object'
-            ? JSON.stringify(arg)
-            : String(arg)
-    ).join(' ');
+    const logText = args.map(arg => {
+        if (typeof arg === 'object') {
+            try {
+                return JSON.stringify(arg);
+            } catch {
+                return String(arg);
+            }
+        }
+        return String(arg);
+    }).join(' ');
 
-    consoleLogs.unshift(`[${time}] [${type}] ${text}`);
+    consoleLogs.unshift(`[${time}] [${type}] ${logText}`);
 
     if (consoleLogs.length > 100) {
         consoleLogs.pop();
@@ -90,21 +98,163 @@ console.error = (...args) => {
     captureLog('ERROR', args);
 };
 
-// ==============================
+// ======================================
+// 起動時間
+// ======================================
+
+function getBotUptimeSeconds() {
+    if (!botStartedAt || !client.isReady()) {
+        return 0;
+    }
+
+    return Math.floor((Date.now() - botStartedAt) / 1000);
+}
+
+function formatUptime(totalSeconds) {
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    return `${days}日 ${hours}時間 ${minutes}分 ${seconds}秒`;
+}
+
+// ======================================
+// PIN認証・Cookieセッション
+// ======================================
+
+const SESSION_MAX_AGE = 12 * 60 * 60 * 1000;
+
+function safeCompare(a, b) {
+    const first = Buffer.from(String(a));
+    const second = Buffer.from(String(b));
+
+    if (first.length !== second.length) {
+        return false;
+    }
+
+    return crypto.timingSafeEqual(first, second);
+}
+
+function createSessionToken() {
+    const expires = Date.now() + SESSION_MAX_AGE;
+
+    const signature = crypto
+        .createHmac('sha256', SESSION_SECRET)
+        .update(String(expires))
+        .digest('hex');
+
+    return `${expires}.${signature}`;
+}
+
+function getCookie(req, name) {
+    const cookies = (req.headers.cookie || '').split(';');
+
+    for (const cookie of cookies) {
+        const index = cookie.indexOf('=');
+
+        if (index === -1) continue;
+
+        const key = cookie.slice(0, index).trim();
+        const value = cookie.slice(index + 1).trim();
+
+        if (key === name) {
+            try {
+                return decodeURIComponent(value);
+            } catch {
+                return null;
+            }
+        }
+    }
+
+    return null;
+}
+
+function verifySession(req) {
+    const token = getCookie(req, 'admin_session');
+
+    if (!token) return false;
+
+    const parts = token.split('.');
+
+    if (parts.length !== 2) return false;
+
+    const [expires, signature] = parts;
+
+    if (!/^\d+$/.test(expires)) return false;
+
+    if (Number(expires) < Date.now()) return false;
+
+    const expected = crypto
+        .createHmac('sha256', SESSION_SECRET)
+        .update(expires)
+        .digest('hex');
+
+    return safeCompare(signature, expected);
+}
+
+function requireAdmin(req, res, next) {
+    if (!verifySession(req)) {
+        return res.status(401).json({
+            error: 'ログインしてください'
+        });
+    }
+
+    next();
+}
+
+function setSessionCookie(res) {
+    const secure = process.env.NODE_ENV === 'production';
+
+    res.cookie = undefined;
+
+    res.setHeader(
+        'Set-Cookie',
+        `admin_session=${encodeURIComponent(createSessionToken())}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${SESSION_MAX_AGE / 1000}${secure ? '; Secure' : ''}`
+    );
+}
+
+function clearSessionCookie(res) {
+    const secure = process.env.NODE_ENV === 'production';
+
+    res.setHeader(
+        'Set-Cookie',
+        `admin_session=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`
+    );
+}
+
+// ======================================
+// Discord Bot
+// ======================================
+
+const client = new Client({
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent
+    ],
+    ws: {
+        properties: {
+            browser: 'Discord Android'
+        }
+    }
+});
+
+// ======================================
 // スラッシュコマンド
-// ==============================
+// ======================================
 
 const commands = [
     new SlashCommandBuilder()
         .setName('ここで話さない')
-        .setDescription('このチャンネルの自動返信を停止'),
+        .setDescription('このチャンネルを自動返信対象から外すんね'),
 
     new SlashCommandBuilder()
         .setName('ここで話す')
-        .setDescription('このチャンネルで自動返信')
+        .setDescription('指定したチャンネルで自動返信するぜ☆')
         .addBooleanOption(option =>
             option.setName('メンションなし')
-                .setDescription('メンションなしでも返信する')
+                .setDescription('メンションなしでも返信するか')
                 .setRequired(false)
         )
         .addChannelOption(option =>
@@ -114,7 +264,7 @@ const commands = [
         )
         .addIntegerOption(option =>
             option.setName('確率')
-                .setDescription('返信確率')
+                .setDescription('返信確率（1〜100%）')
                 .setMinValue(1)
                 .setMaxValue(100)
                 .setRequired(false)
@@ -122,10 +272,10 @@ const commands = [
 
     new SlashCommandBuilder()
         .setName('確率変えよー')
-        .setDescription('返信確率を変更')
+        .setDescription('このチャンネルの反応確率を変更')
         .addIntegerOption(option =>
             option.setName('確率')
-                .setDescription('1〜100')
+                .setDescription('新しい確率')
                 .setMinValue(1)
                 .setMaxValue(100)
                 .setRequired(true)
@@ -133,11 +283,11 @@ const commands = [
 
     new SlashCommandBuilder()
         .setName('今どんなかんじ')
-        .setDescription('Botの状態を確認'),
+        .setDescription('Botの状態を確認する'),
 
     new SlashCommandBuilder()
         .setName('ステータス')
-        .setDescription('Botのステータスを変更')
+        .setDescription('Botのプロフィールを変更')
         .addStringOption(option =>
             option.setName('内容')
                 .setDescription('表示する文字')
@@ -151,8 +301,7 @@ const commands = [
                     { name: 'プレイ中', value: 'Playing' },
                     { name: '視聴中', value: 'Watching' },
                     { name: '再生中', value: 'Listening' },
-                    { name: '参戦中', value: 'Competing' },
-                    { name: 'カスタム', value: 'Custom' }
+                    { name: '参戦中', value: 'Competing' }
                 )
         )
         .addStringOption(option =>
@@ -168,373 +317,50 @@ const commands = [
         )
 ].map(command => command.toJSON());
 
-// ==============================
-// Discordクライアント生成
-// ==============================
-
-function createClient() {
-    const bot = new Client({
-        intents: [
-            GatewayIntentBits.Guilds,
-            GatewayIntentBits.GuildMessages,
-            GatewayIntentBits.MessageContent
-        ],
-        ws: {
-            properties: {
-                browser: 'Discord Android'
-            }
-        }
-    });
-
-    bot.once('ready', async () => {
-        if (stopRequested) {
-            await bot.destroy();
-            botState = 'stopped';
-            return;
-        }
-
-        botState = 'running';
-        botLastError = '';
-
-        console.log(`${bot.user.tag} がログインしました！`);
-
-        bot.user.setPresence({
-            activities: [{
-                name: currentActivityText,
-                type: currentActivityType
-            }],
-            status: currentOnlineStatus
-        });
-
-        const rest = new REST({ version: '10' })
-            .setToken(process.env.DISCORD_TOKEN);
-
-        try {
-            await rest.put(
-                Routes.applicationCommands(bot.user.id),
-                { body: commands }
-            );
-
-            console.log('スラッシュコマンド登録完了！');
-
-        } catch (error) {
-            console.error('コマンド登録エラー:', error);
-        }
-    });
-
-    bot.on('guildCreate', guild => {
-        stats.totalAuthCount++;
-        console.log(`新しいサーバーに導入: ${guild.name}`);
-    });
-
-    // ==============================
-    // コマンド処理
-    // ==============================
-
-    bot.on('interactionCreate', async interaction => {
-        if (
-            !interaction.isChatInputCommand() ||
-            !bot.isReady() ||
-            stopRequested
-        ) return;
-
-        try {
-            stats.totalCommandsExecuted++;
-
-            const { commandName, channelId } = interaction;
-
-            if (commandName === 'ここで話さない') {
-                channelSettings.delete(channelId);
-
-                await interaction.reply(
-                    '了解！このチャンネルの自動返信を停止するね！'
-                );
-            }
-
-            else if (commandName === 'ここで話す') {
-                const target =
-                    interaction.options.getChannel('チャンネル') ||
-                    interaction.channel;
-
-                const enabled =
-                    interaction.options.getBoolean('メンションなし') ?? true;
-
-                const probability =
-                    interaction.options.getInteger('確率') ?? 100;
-
-                channelSettings.set(target.id, {
-                    enabled,
-                    probability
-                });
-
-                await interaction.reply(
-                    `自動返信を設定したよ！\n` +
-                    `チャンネル: <#${target.id}>\n` +
-                    `メンションなし: ${enabled ? 'ON' : 'OFF'}\n` +
-                    `確率: ${probability}%`
-                );
-            }
-
-            else if (commandName === '確率変えよー') {
-                const probability =
-                    interaction.options.getInteger('確率');
-
-                channelSettings.set(channelId, {
-                    enabled: true,
-                    probability
-                });
-
-                await interaction.reply(
-                    `返信確率を ${probability}% に変更したよ！`
-                );
-            }
-
-            else if (commandName === '今どんなかんじ') {
-                const uptime = Math.floor(
-                    (Date.now() - stats.startTime) / 1000
-                );
-
-                const hours = Math.floor(uptime / 3600);
-                const minutes = Math.floor((uptime % 3600) / 60);
-
-                const guildCount = bot.guilds.cache.size;
-
-                const userCount = bot.guilds.cache.reduce(
-                    (total, guild) => total + guild.memberCount,
-                    0
-                );
-
-                const embed = new EmbedBuilder()
-                    .setColor(0x00FF7F)
-                    .setTitle('📊 AIしゅんのステータス')
-                    .addFields(
-                        {
-                            name: 'Ping',
-                            value: `${bot.ws.ping}ms`,
-                            inline: true
-                        },
-                        {
-                            name: '稼働時間',
-                            value: `${hours}時間 ${minutes}分`,
-                            inline: true
-                        },
-                        {
-                            name: 'サーバー数',
-                            value: `${guildCount}`,
-                            inline: true
-                        },
-                        {
-                            name: 'ユーザー数',
-                            value: `${userCount}`,
-                            inline: true
-                        },
-                        {
-                            name: '総送信数',
-                            value: `${stats.totalSentMessages}`,
-                            inline: true
-                        },
-                        {
-                            name: 'モード',
-                            value: 'ランダムセリフ返信',
-                            inline: true
-                        }
-                    );
-
-                await interaction.reply({ embeds: [embed] });
-            }
-
-            else if (commandName === 'ステータス') {
-                const text = interaction.options.getString('内容');
-
-                const type = interaction.options.getString('種類') || 'Playing';
-
-                const online = interaction.options.getString('オンライン状態');
-
-                const typeMap = {
-                    Playing: ActivityType.Playing,
-                    Watching: ActivityType.Watching,
-                    Listening: ActivityType.Listening,
-                    Competing: ActivityType.Competing,
-                    Custom: ActivityType.Custom
-                };
-
-                currentActivityText = text;
-                currentActivityType = typeMap[type];
-
-                if (online) {
-                    currentOnlineStatus = online;
-                }
-
-                bot.user.setPresence({
-                    activities: [{
-                        name: text,
-                        type: currentActivityType
-                    }],
-                    status: currentOnlineStatus
-                });
-
-                await interaction.reply(
-                    `ステータスを「${text}」に変更したよ！`
-                );
-            }
-
-        } catch (error) {
-            console.error('コマンド処理エラー:', error);
-
-            if (!interaction.replied && !interaction.deferred) {
-                await interaction.reply({
-                    content: 'コマンド処理中にエラーが発生したよ。',
-                    ephemeral: true
-                }).catch(() => {});
-            }
-        }
-    });
-
-    // ==============================
-    // ランダム返信
-    // ==============================
-
-    bot.on('messageCreate', async message => {
-        if (
-            !bot.isReady() ||
-            stopRequested ||
-            message.author.bot ||
-            !message.guild
-        ) return;
-
-        stats.totalReceivedMessages++;
-
-        try {
-            const mentioned = message.mentions.has(bot.user);
-
-            let replyToBot = false;
-
-            if (message.reference?.messageId) {
-                try {
-                    const replied = await message.channel.messages.fetch(
-                        message.reference.messageId
-                    );
-
-                    replyToBot = replied.author.id === bot.user.id;
-
-                } catch (error) {}
-            }
-
-            const setting = channelSettings.get(message.channel.id);
-
-            let shouldReply = false;
-
-            if (mentioned || replyToBot) {
-                shouldReply = true;
-            } else if (setting?.enabled) {
-                shouldReply =
-                    Math.random() * 100 < setting.probability;
-            }
-
-            if (!shouldReply) return;
-
-            if (!Array.isArray(messages) || messages.length === 0) {
-                console.error('messages.js にセリフがありません。');
-                return;
-            }
-
-            await message.channel.sendTyping();
-
-            const randomMessage =
-                messages[Math.floor(Math.random() * messages.length)];
-
-            if (
-                typeof randomMessage !== 'string' ||
-                !randomMessage.trim()
-            ) return;
-
-            const greetings = [
-                'こんにちは！',
-                'やっほー！',
-                'お疲れ様！',
-                'おっ、',
-                'やあ！',
-                'こんにちはだよ！'
-            ];
-
-            const greeting =
-                greetings[Math.floor(Math.random() * greetings.length)];
-
-            await message.reply(`${greeting} ${randomMessage}`);
-
-            stats.totalSentMessages++;
-
-        } catch (error) {
-            console.error('自動返信エラー:', error);
-        }
-    });
-
-    bot.on('error', error => {
-        botLastError = error.message || String(error);
-        console.error('Discordエラー:', botLastError);
-    });
-
-    bot.on('shardDisconnect', () => {
-        if (!stopRequested) {
-            botState = 'disconnected';
-            console.log('Discordとの接続が切断されました。');
-        }
-    });
-
-    return bot;
-}
-
-// ==============================
-// Bot起動処理
-// ==============================
+// ======================================
+// Bot起動
+// ======================================
 
 async function startBot() {
-    if (!process.env.DISCORD_TOKEN) {
+    if (!DISCORD_TOKEN) {
         throw new Error('DISCORD_TOKEN が設定されていません。');
     }
 
-    if (client?.isReady()) {
+    if (client.isReady()) {
         botState = 'running';
         return;
     }
 
     if (loginPromise) {
-        return loginPromise;
+        await loginPromise;
+        return;
     }
 
     stopRequested = false;
     botState = 'starting';
     botLastError = '';
 
-    const bot = createClient();
-    client = bot;
-
-    const currentLogin = bot.login(process.env.DISCORD_TOKEN);
-
+    const currentLogin = client.login(DISCORD_TOKEN);
     loginPromise = currentLogin;
 
     try {
         await currentLogin;
 
-        if (stopRequested || client !== bot) {
-            await bot.destroy();
+        if (stopRequested) {
+            client.destroy();
+            botStartedAt = null;
+            botState = 'stopped';
             return;
         }
 
-        botState = bot.isReady() ? 'running' : 'starting';
+        botState = client.isReady() ? 'running' : 'starting';
 
-        console.log('Botログイン処理完了！');
+        console.log('Discord Botのログイン処理が完了しました。');
 
     } catch (error) {
         botState = 'stopped';
+        botStartedAt = null;
         botLastError = error.message || String(error);
-
-        console.error('Bot起動エラー:', botLastError);
-
-        if (client === bot) {
-            client = null;
-        }
-
         throw error;
 
     } finally {
@@ -544,21 +370,18 @@ async function startBot() {
     }
 }
 
-// ==============================
-// Bot停止処理
-// ==============================
+// ======================================
+// Bot停止
+// ======================================
 
 async function stopBot() {
     stopRequested = true;
     botState = 'stopping';
 
-    const bot = client;
-    const pendingLogin = loginPromise;
-
     try {
-        if (bot) {
-            await bot.destroy();
-        }
+        client.destroy();
+
+        const pendingLogin = loginPromise;
 
         if (pendingLogin) {
             await Promise.race([
@@ -567,22 +390,18 @@ async function stopBot() {
             ]);
         }
 
-        // ログイン完了後に再接続してしまうケースを防止
-        if (client === bot && bot) {
-            await bot.destroy();
-            client = null;
-        }
+        client.destroy();
 
         loginPromise = null;
+        botStartedAt = null;
         botState = 'stopped';
         botLastError = '';
 
-        console.log(
-            'Bot停止完了！Web管理パネルは稼働中です。'
-        );
+        console.log('Botを停止しました。Web管理パネルは稼働中です。');
 
     } catch (error) {
         botState = 'stopped';
+        botStartedAt = null;
         botLastError = error.message || String(error);
 
         console.error('Bot停止エラー:', botLastError);
@@ -591,67 +410,463 @@ async function stopBot() {
     }
 }
 
-// ==============================
-// Web管理パネル
-// ==============================
+// ======================================
+// Discord Ready
+// ======================================
 
+client.on('ready', async () => {
+    if (stopRequested) {
+        client.destroy();
+        botStartedAt = null;
+        botState = 'stopped';
+        return;
+    }
+
+    botState = 'running';
+    botStartedAt = Date.now();
+    botLastError = '';
+
+    console.log(`${client.user.tag} がログインしました！`);
+
+    client.user.setPresence({
+        activities: [{
+            name: currentActivityText,
+            type: currentActivityType
+        }],
+        status: currentOnlineStatus
+    });
+
+    const rest = new REST({ version: '10' })
+        .setToken(DISCORD_TOKEN);
+
+    try {
+        await rest.put(
+            Routes.applicationCommands(client.user.id),
+            { body: commands }
+        );
+
+        console.log('スラッシュコマンド登録完了！');
+
+    } catch (error) {
+        console.error('コマンド登録エラー:', error);
+    }
+});
+
+// ======================================
+// サーバー参加
+// ======================================
+
+client.on('guildCreate', guild => {
+    stats.totalAuthCount++;
+
+    console.log(`新しいサーバーに導入されました: ${guild.name}`);
+});
+
+// ======================================
+// スラッシュコマンド処理
+// ======================================
+
+client.on('interactionCreate', async interaction => {
+    if (!interaction.isChatInputCommand()) return;
+    if (!client.isReady() || stopRequested) return;
+
+    stats.totalCommandsExecuted++;
+
+    const { commandName, channelId } = interaction;
+
+    try {
+        if (commandName === 'ここで話さない') {
+            channelSettings.delete(channelId);
+
+            await interaction.reply(
+                '了解！このチャンネルではもう勝手に話さないようにするんね〜'
+            );
+        }
+
+        else if (commandName === 'ここで話す') {
+            const targetChannel =
+                interaction.options.getChannel('チャンネル') ||
+                interaction.channel;
+
+            const noMention =
+                interaction.options.getBoolean('メンションなし') ?? true;
+
+            const probability =
+                interaction.options.getInteger('確率') ?? 100;
+
+            channelSettings.set(targetChannel.id, {
+                enabled: noMention,
+                probability
+            });
+
+            await interaction.reply(
+                `よっしゃ！ <#${targetChannel.id}> で自動返信を設定したぜ☆（メンションなし反応: **${noMention ? 'ON' : 'OFF'}** / 反応確率: **${probability}%**）`
+            );
+        }
+
+        else if (commandName === '確率変えよー') {
+            const probability =
+                interaction.options.getInteger('確率');
+
+            const current = channelSettings.get(channelId);
+
+            if (!current || !current.enabled) {
+                channelSettings.set(channelId, {
+                    enabled: true,
+                    probability
+                });
+
+                await interaction.reply(
+                    `自動返信ON！反応確率を **${probability}%** に設定したぜ☆`
+                );
+
+            } else {
+                current.probability = probability;
+                channelSettings.set(channelId, current);
+
+                await interaction.reply(
+                    `反応確率を **${probability}%** に変更したぜ☆`
+                );
+            }
+        }
+
+        else if (commandName === '今どんなかんじ') {
+            const uptime = getBotUptimeSeconds();
+
+            const guildCount = client.guilds.cache.size;
+
+            const userCount = client.guilds.cache.reduce(
+                (total, guild) => total + guild.memberCount,
+                0
+            );
+
+            const embed = new EmbedBuilder()
+                .setColor(0x00FF7F)
+                .setTitle('📊 しゅんAIBOTのステータスだぜ☆')
+                .addFields(
+                    {
+                        name: '📶 応答速度',
+                        value: `${client.ws.ping} ms`,
+                        inline: true
+                    },
+                    {
+                        name: '⏱️ 連続稼働時間',
+                        value: formatUptime(uptime),
+                        inline: true
+                    },
+                    {
+                        name: '🏰 導入サーバー数',
+                        value: `${guildCount} サーバー`,
+                        inline: true
+                    },
+                    {
+                        name: '👥 合計ユーザー数',
+                        value: `${userCount} 人`,
+                        inline: true
+                    },
+                    {
+                        name: '💬 総送信数',
+                        value: `${stats.totalSentMessages} 件`,
+                        inline: true
+                    },
+                    {
+                        name: '🤖 モード',
+                        value: 'ランダムセリフ',
+                        inline: true
+                    },
+                    {
+                        name: '🎮 表示ステータス',
+                        value: `\`${currentActivityText}\``,
+                        inline: false
+                    }
+                );
+
+            await interaction.reply({ embeds: [embed] });
+        }
+
+        else if (commandName === 'ステータス') {
+            const text = interaction.options.getString('内容');
+
+            const typeStr =
+                interaction.options.getString('種類') || 'Playing';
+
+            const onlineOpt =
+                interaction.options.getString('オンライン状態');
+
+            const typeMap = {
+                Playing: ActivityType.Playing,
+                Watching: ActivityType.Watching,
+                Listening: ActivityType.Listening,
+                Competing: ActivityType.Competing
+            };
+
+            currentActivityText = text;
+            currentActivityType = typeMap[typeStr] || ActivityType.Playing;
+
+            if (onlineOpt) {
+                currentOnlineStatus = onlineOpt;
+            }
+
+            client.user.setPresence({
+                activities: [{
+                    name: text,
+                    type: currentActivityType
+                }],
+                status: currentOnlineStatus
+            });
+
+            await interaction.reply(
+                `🎮 ステータスを **「${text}」** に変更したぜ☆`
+            );
+        }
+
+    } catch (error) {
+        console.error('コマンド処理エラー:', error);
+
+        if (!interaction.replied && !interaction.deferred) {
+            await interaction.reply({
+                content: 'エラーが発生しました。',
+                ephemeral: true
+            }).catch(() => {});
+        }
+    }
+});
+
+// ======================================
+// ランダム返信
+// ======================================
+
+client.on('messageCreate', async message => {
+    if (!client.isReady()) return;
+    if (stopRequested) return;
+    if (message.author.bot || !message.guild) return;
+
+    stats.totalReceivedMessages++;
+
+    const isMentioned = message.mentions.has(client.user);
+
+    let isReplyToBot = false;
+
+    if (message.reference && message.reference.messageId) {
+        try {
+            const repliedMessage =
+                await message.channel.messages.fetch(
+                    message.reference.messageId
+                );
+
+            if (repliedMessage.author.id === client.user.id) {
+                isReplyToBot = true;
+            }
+        } catch {}
+    }
+
+    const setting = channelSettings.get(message.channel.id);
+
+    let shouldReply = false;
+
+    if (isMentioned || isReplyToBot) {
+        shouldReply = true;
+
+    } else if (setting && setting.enabled) {
+        const roll = Math.random() * 100;
+
+        if (roll < setting.probability) {
+            shouldReply = true;
+        }
+    }
+
+    if (!shouldReply) return;
+
+    if (!messages || messages.length === 0) return;
+
+    const randomMsg =
+        messages[Math.floor(Math.random() * messages.length)];
+
+    if (
+        !randomMsg ||
+        typeof randomMsg !== 'string' ||
+        randomMsg.trim() === ''
+    ) return;
+
+    const greetings = [
+        'こんにちは！',
+        'やっほー！',
+        'お疲れ様！',
+        'おっ、',
+        'やあ！',
+        'こんにちはだよ！'
+    ];
+
+    const greeting =
+        greetings[Math.floor(Math.random() * greetings.length)];
+
+    const finalReply = `${greeting} ${randomMsg}`;
+
+    try {
+        await message.channel.sendTyping();
+        await message.reply(finalReply);
+
+        stats.totalSentMessages++;
+
+    } catch (error) {
+        console.error('返信エラー:', error);
+    }
+});
+
+// ======================================
+// Webサーバー
+// ======================================
+
+// UptimeRobot用
 app.get('/ping', (req, res) => {
     res.status(200).send('OK');
 });
 
-// ==============================
-// 統計API
-// ==============================
+// ======================================
+// ログイン画面
+// ======================================
 
-app.get('/api/stats', (req, res) => {
-    if (!ADMIN_PIN || req.query.pin !== ADMIN_PIN) {
-        return res.status(401).json({
-            error: 'Unauthorized'
-        });
+app.get('/', (req, res) => {
+    if (verifySession(req)) {
+        return res.redirect('/admin');
     }
 
-    const memory = process.memoryUsage();
+    res.send(`
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>しゅんAIBOT ログイン</title>
+<style>
+body {
+    font-family: sans-serif;
+    background: #1e1e1e;
+    color: white;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    margin: 0;
+}
+.box {
+    background: #2c2f33;
+    padding: 30px;
+    border-radius: 12px;
+    text-align: center;
+    width: 300px;
+    box-shadow: 0 4px 15px #0008;
+}
+input {
+    padding: 12px;
+    font-size: 18px;
+    width: 80%;
+    border-radius: 6px;
+    border: none;
+    text-align: center;
+    margin-bottom: 15px;
+}
+button {
+    padding: 12px;
+    background: #00FF7F;
+    color: black;
+    font-weight: bold;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    width: 90%;
+}
+</style>
+</head>
+<body>
+<div class="box">
+<h2>🔒 しゅんAIBOT<br>管理パネル</h2>
+<p>管理用PINを入力してね</p>
+<form action="/login" method="POST">
+<input type="password" name="pin" maxlength="100"
+placeholder="PINコード" required autofocus>
+<br>
+<button type="submit">ログイン</button>
+</form>
+</div>
+</body>
+</html>
+    `);
+});
 
-    const uptime = Math.floor(
-        (Date.now() - stats.startTime) / 1000
-    );
+// ======================================
+// ログイン処理
+// ======================================
 
-    const guildCount = client?.isReady()
-        ? client.guilds.cache.size
-        : 0;
+app.post('/login', (req, res) => {
+    const pin = String(req.body.pin || '');
 
-    const userCount = client?.isReady()
-        ? client.guilds.cache.reduce(
-            (total, guild) => total + guild.memberCount,
-            0
-        )
-        : 0;
+    if (!ADMIN_PIN || !safeCompare(pin, ADMIN_PIN)) {
+        return res.status(401).send(`
+            <h2 style="color:red;text-align:center;">
+                PINコードが違います！
+            </h2>
+            <p style="text-align:center;">
+                <a href="/">ログイン画面に戻る</a>
+            </p>
+        `);
+    }
 
-    const statusMap = {
+    setSessionCookie(res);
+
+    res.redirect('/admin');
+});
+
+// ======================================
+// ログアウト
+// ======================================
+
+app.post('/logout', (req, res) => {
+    clearSessionCookie(res);
+    res.redirect('/');
+});
+
+// ======================================
+// ステータスAPI
+// ======================================
+
+app.get('/api/stats', requireAdmin, (req, res) => {
+    const memoryUsage = process.memoryUsage();
+
+    const uptimeSeconds = getBotUptimeSeconds();
+
+    const statusNameMap = {
         online: '🟢 オンライン',
         idle: '🌙 退席中',
         dnd: '⛔ 取り込み中',
         invisible: '⚫ オフライン表示'
     };
 
+    const guildCount = client.isReady()
+        ? client.guilds.cache.size
+        : 0;
+
+    const userCount = client.isReady()
+        ? client.guilds.cache.reduce(
+            (total, guild) => total + guild.memberCount,
+            0
+        )
+        : 0;
+
     res.json({
         botState,
-        discordConnected: Boolean(client?.isReady()),
+        discordConnected: client.isReady(),
         botLastError,
 
         onlineStatusLabel:
-            statusMap[currentOnlineStatus],
+            statusNameMap[currentOnlineStatus] || 'オンライン',
 
         activityText: currentActivityText,
 
-        ping: client?.isReady()
-            ? client.ws.ping
-            : 0,
+        ping: client.isReady() ? client.ws.ping : 0,
 
-        uptimeText:
-            `${Math.floor(uptime / 86400)}日 ` +
-            `${Math.floor((uptime % 86400) / 3600)}時間 ` +
-            `${Math.floor((uptime % 3600) / 60)}分`,
+        uptimeSeconds,
+        uptimeText: formatUptime(uptimeSeconds),
 
         totalSentMessages: stats.totalSentMessages,
         totalReceivedMessages: stats.totalReceivedMessages,
@@ -662,7 +877,7 @@ app.get('/api/stats', (req, res) => {
         guildCount,
         userCount,
 
-        rssMB: (memory.rss / 1024 / 1024).toFixed(2),
+        rssMB: (memoryUsage.rss / 1024 / 1024).toFixed(2),
 
         activeChannelsCount: channelSettings.size,
 
@@ -670,90 +885,12 @@ app.get('/api/stats', (req, res) => {
     });
 });
 
-// ==============================
-// ログイン画面
-// ==============================
+// ======================================
+// 管理パネル操作
+// ======================================
 
-app.get('/', (req, res) => {
-    res.send(`
-    <!DOCTYPE html>
-    <html lang="ja">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>AIしゅん 管理パネル</title>
-
-        <style>
-            body {
-                background: #1e1e1e;
-                color: white;
-                font-family: sans-serif;
-                display: flex;
-                justify-content: center;
-                align-items: center;
-                height: 100vh;
-                margin: 0;
-            }
-
-            .box {
-                background: #2c2f33;
-                padding: 30px;
-                border-radius: 15px;
-                text-align: center;
-                width: 300px;
-            }
-
-            input {
-                padding: 12px;
-                width: 85%;
-                margin: 15px 0;
-                border-radius: 6px;
-                border: none;
-            }
-
-            button {
-                padding: 12px;
-                width: 95%;
-                background: #00ff7f;
-                border: none;
-                border-radius: 6px;
-                font-weight: bold;
-                cursor: pointer;
-            }
-        </style>
-    </head>
-
-    <body>
-        <div class="box">
-            <h2>🤖 AIしゅん</h2>
-            <h3>管理パネルログイン</h3>
-
-            <form action="/admin" method="POST">
-                <input
-                    type="password"
-                    name="pin"
-                    placeholder="管理PIN"
-                    required
-                >
-
-                <button type="submit">ログイン</button>
-            </form>
-        </div>
-    </body>
-    </html>
-    `);
-});
-
-// ==============================
-// 管理パネル
-// ==============================
-
-app.post('/admin', async (req, res) => {
-    const { pin, action, newActivity, newOnlineStatus } = req.body;
-
-    if (!ADMIN_PIN || pin !== ADMIN_PIN) {
-        return res.status(401).send('PINが違います。');
-    }
+app.post('/admin', requireAdmin, async (req, res) => {
+    const action = req.body.action;
 
     try {
         if (action === 'bot-start') {
@@ -764,17 +901,22 @@ app.post('/admin', async (req, res) => {
             await stopBot();
         }
 
-        if (newActivity?.trim()) {
-            currentActivityText = newActivity.trim();
+        if (
+            req.body.newActivity &&
+            req.body.newActivity.trim().length > 0
+        ) {
+            currentActivityText = req.body.newActivity.trim();
         }
 
         if (
-            ['online', 'idle', 'dnd'].includes(newOnlineStatus)
+            req.body.newOnlineStatus &&
+            ['online', 'idle', 'dnd', 'invisible']
+                .includes(req.body.newOnlineStatus)
         ) {
-            currentOnlineStatus = newOnlineStatus;
+            currentOnlineStatus = req.body.newOnlineStatus;
         }
 
-        if (client?.isReady()) {
+        if (client.isReady() && client.user) {
             client.user.setPresence({
                 activities: [{
                     name: currentActivityText,
@@ -786,367 +928,391 @@ app.post('/admin', async (req, res) => {
 
     } catch (error) {
         botLastError = error.message || String(error);
-        console.error('管理パネル処理エラー:', botLastError);
+        console.error('管理パネル操作エラー:', botLastError);
     }
 
-    res.redirect('/admin?pin=' + encodeURIComponent(ADMIN_PIN));
+    res.redirect('/admin');
 });
 
-// ==============================
-// 管理画面表示
-// ==============================
+// ======================================
+// 管理パネル画面
+// ======================================
 
-app.get('/admin', (req, res) => {
-    if (!ADMIN_PIN || req.query.pin !== ADMIN_PIN) {
-        return res.redirect('/');
-    }
-
+app.get('/admin', requireAdmin, (req, res) => {
     res.send(`
-    <!DOCTYPE html>
-    <html lang="ja">
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>しゅんAIBOT 管理パネル</title>
 
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body {
+    font-family: sans-serif;
+    background: #1e1e1e;
+    color: white;
+    padding: 20px;
+    max-width: 750px;
+    margin: 0 auto;
+}
+.card {
+    background: #2c2f33;
+    padding: 20px;
+    border-radius: 10px;
+    margin-bottom: 20px;
+}
+h1 {
+    color: #00FF7F;
+    font-size: 22px;
+}
+h3 {
+    color: #00FF7F;
+    border-bottom: 1px solid #444;
+    padding-bottom: 8px;
+}
+.live-badge {
+    font-size: 12px;
+    background: #00FF7F;
+    color: black;
+    padding: 5px 9px;
+    border-radius: 12px;
+}
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
+}
+.stat {
+    font-size: 14px;
+    background: #23272a;
+    padding: 12px;
+    border-radius: 6px;
+}
+.stat strong {
+    color: #aaa;
+    display: block;
+    font-size: 12px;
+    margin-bottom: 5px;
+}
+.stat span {
+    font-size: 15px;
+    font-weight: bold;
+}
+.btn-group {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+}
+button {
+    padding: 11px;
+    border: none;
+    border-radius: 6px;
+    font-weight: bold;
+    cursor: pointer;
+    flex: 1;
+}
+input[type="text"] {
+    padding: 10px;
+    border-radius: 6px;
+    border: none;
+    flex: 1;
+    min-width: 100px;
+}
+.btn-normal {
+    background: #00FF7F;
+    color: black;
+}
+.btn-maint {
+    background: #FFD700;
+    color: black;
+}
+.btn-stop {
+    background: #FF4500;
+    color: white;
+}
+.btn-blue {
+    background: #5865F2;
+    color: white;
+}
+.console-box {
+    background: black;
+    color: #00FF7F;
+    font-family: monospace;
+    padding: 12px;
+    border-radius: 6px;
+    height: 180px;
+    overflow-y: auto;
+    font-size: 12px;
+    white-space: pre-wrap;
+}
+.logout {
+    background: #555;
+    color: white;
+    width: 100%;
+}
+</style>
+</head>
 
-        <title>AIしゅん 管理パネル</title>
+<body>
 
-        <style>
-            body {
-                background: #161821;
-                color: white;
-                font-family: Arial, sans-serif;
-                padding: 20px;
-                max-width: 850px;
-                margin: auto;
+<h1>
+🤖 しゅんAIBOT 管理パネル
+<span class="live-badge">⚡ 1秒自動更新</span>
+</h1>
+
+<div class="card">
+<h3>🤖 Bot起動・停止管理</h3>
+
+<div class="grid">
+    <div class="stat">
+        <strong>Botプロセス状態</strong>
+        <span id="botState">確認中...</span>
+    </div>
+
+    <div class="stat">
+        <strong>Discord接続状態</strong>
+        <span id="discordConnected">確認中...</span>
+    </div>
+</div>
+
+<div class="btn-group">
+    <form action="/admin" method="POST" style="flex:1;">
+        <input type="hidden" name="action" value="bot-start">
+        <button class="btn-normal" type="submit">▶ Bot起動</button>
+    </form>
+
+    <form action="/admin" method="POST" style="flex:1;">
+        <input type="hidden" name="action" value="bot-stop">
+        <button class="btn-stop" type="submit">■ Bot停止</button>
+    </form>
+</div>
+
+<p id="botLastError" style="color:#ff7777;"></p>
+
+<small style="color:#aaa;">
+Botを停止してもWeb管理パネルは動き続けます。
+</small>
+</div>
+
+<div class="card">
+<h3>📊 基本ステータス</h3>
+
+<div class="grid">
+
+    <div class="stat">
+        <strong>オンライン状態</strong>
+        <span id="onlineStatusLabel">読込中...</span>
+    </div>
+
+    <div class="stat">
+        <strong>表示ステータス</strong>
+        <span id="activityText">読込中...</span>
+    </div>
+
+    <div class="stat">
+        <strong>応答速度</strong>
+        <span><span id="ping">0</span> ms</span>
+    </div>
+
+    <div class="stat">
+        <strong>連続稼働時間</strong>
+        <span id="uptimeText">0日 0時間 0分 0秒</span>
+    </div>
+
+    <div class="stat">
+        <strong>導入サーバー数</strong>
+        <span id="guildCount">0</span>
+    </div>
+
+    <div class="stat">
+        <strong>総ユーザー数</strong>
+        <span id="userCount">0</span>
+    </div>
+
+    <div class="stat">
+        <strong>総送信メッセージ数</strong>
+        <span id="totalSentMessages">0</span>
+    </div>
+
+    <div class="stat">
+        <strong>受信メッセージ数</strong>
+        <span id="totalReceivedMessages">0</span>
+    </div>
+
+    <div class="stat">
+        <strong>実行コマンド数</strong>
+        <span id="totalCommandsExecuted">0</span>
+    </div>
+
+    <div class="stat">
+        <strong>メモリ使用量</strong>
+        <span id="rssMB">0</span> MB
+    </div>
+
+</div>
+</div>
+
+<div class="card">
+<h3>💻 リアルタイムコンソールログ</h3>
+<div id="logs" class="console-box">
+ログを読み込んでいます...
+</div>
+</div>
+
+<div class="card">
+<h3>🎮 ステータス・オンライン状態変更</h3>
+
+<form action="/admin" method="POST"
+style="display:flex;gap:8px;margin-bottom:12px;">
+    <input type="text"
+        name="newActivity"
+        placeholder="新しいステータス文字を入力"
+        required>
+    <button type="submit" class="btn-blue">
+        文字変更
+    </button>
+</form>
+
+<div class="btn-group">
+
+<form action="/admin" method="POST" style="flex:1;">
+    <input type="hidden" name="newOnlineStatus" value="online">
+    <button class="btn-normal">🟢 オンライン</button>
+</form>
+
+<form action="/admin" method="POST" style="flex:1;">
+    <input type="hidden" name="newOnlineStatus" value="idle">
+    <button class="btn-maint">🌙 退席中</button>
+</form>
+
+<form action="/admin" method="POST" style="flex:1;">
+    <input type="hidden" name="newOnlineStatus" value="dnd">
+    <button class="btn-stop">⛔ 取り込み中</button>
+</form>
+
+<form action="/admin" method="POST" style="flex:1;">
+    <input type="hidden" name="newOnlineStatus" value="invisible">
+    <button style="background:#555;color:white;">
+        ⚫ オフライン表示
+    </button>
+</form>
+
+</div>
+</div>
+
+<div class="card">
+<form action="/logout" method="POST">
+    <button class="logout" type="submit">
+        ログアウト
+    </button>
+</form>
+</div>
+
+<script>
+async function updateStats() {
+    try {
+        const response = await fetch('/api/stats', {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store'
+        });
+
+        if (response.status === 401) {
+            location.href = '/';
+            return;
+        }
+
+        if (!response.ok) return;
+
+        const data = await response.json();
+
+        const ids = [
+            'onlineStatusLabel',
+            'activityText',
+            'ping',
+            'uptimeText',
+            'guildCount',
+            'userCount',
+            'totalSentMessages',
+            'totalReceivedMessages',
+            'totalCommandsExecuted',
+            'rssMB'
+        ];
+
+        for (const id of ids) {
+            const element = document.getElementById(id);
+
+            if (element && data[id] !== undefined) {
+                element.textContent = data[id];
             }
+        }
 
-            h1 {
-                color: #00ff9d;
-            }
+        const connected =
+            document.getElementById('discordConnected');
 
-            .card {
-                background: #252a38;
-                padding: 20px;
-                margin-bottom: 20px;
-                border-radius: 12px;
-            }
+        connected.textContent = data.discordConnected
+            ? '🟢 接続中'
+            : '⚫ 未接続';
 
-            h3 {
-                color: #00ff9d;
-            }
+        const state =
+            document.getElementById('botState');
 
-            .grid {
-                display: grid;
-                grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-                gap: 10px;
-            }
+        const stateNames = {
+            running: '🟢 起動中',
+            starting: '🟡 起動処理中',
+            stopping: '🟠 停止処理中',
+            stopped: '⚫ 停止中'
+        };
 
-            .stat {
-                background: #161821;
-                padding: 15px;
-                border-radius: 8px;
-            }
+        state.textContent =
+            stateNames[data.botState] || data.botState;
 
-            .stat strong {
-                display: block;
-                color: #aaa;
-                margin-bottom: 8px;
-            }
+        const error =
+            document.getElementById('botLastError');
 
-            button {
-                padding: 12px;
-                border: none;
-                border-radius: 7px;
-                cursor: pointer;
-                font-weight: bold;
-                width: 100%;
-            }
+        error.textContent = data.botLastError
+            ? 'エラー: ' + data.botLastError
+            : '';
 
-            .start {
-                background: #00e676;
-                color: black;
-            }
+        const logBox =
+            document.getElementById('logs');
 
-            .stop {
-                background: #ff4444;
-                color: white;
-            }
+        logBox.textContent =
+            data.logs || 'ログはありません';
 
-            .blue {
-                background: #5865f2;
-                color: white;
-            }
+    } catch (error) {
+        console.error('ステータス更新エラー:', error);
+    }
+}
 
-            .yellow {
-                background: #ffd740;
-                color: black;
-            }
+updateStats();
 
-            .btns {
-                display: grid;
-                grid-template-columns: 1fr 1fr;
-                gap: 10px;
-                margin-top: 15px;
-            }
+// 1秒ごとに更新
+setInterval(updateStats, 1000);
+</script>
 
-            input {
-                padding: 12px;
-                border: none;
-                border-radius: 6px;
-                width: 90%;
-                margin: 5px 0;
-            }
-
-            .logs {
-                background: black;
-                color: #00ff7f;
-                padding: 12px;
-                height: 180px;
-                overflow-y: auto;
-                white-space: pre-wrap;
-                font-size: 12px;
-            }
-
-            .error {
-                color: #ff7777;
-                white-space: pre-wrap;
-            }
-        </style>
-    </head>
-
-    <body>
-
-        <h1>🤖 AIしゅん 管理パネル</h1>
-
-        <div class="card">
-            <h3>🤖 Bot起動・停止管理</h3>
-
-            <div class="grid">
-                <div class="stat">
-                    <strong>Bot状態</strong>
-                    <span id="botState">確認中...</span>
-                </div>
-
-                <div class="stat">
-                    <strong>Discord接続</strong>
-                    <span id="discordConnected">確認中...</span>
-                </div>
-            </div>
-
-            <div class="btns">
-
-                <form action="/admin" method="POST">
-                    <input type="hidden" name="pin" value="${escapeHtml(ADMIN_PIN)}">
-                    <input type="hidden" name="action" value="bot-start">
-
-                    <button class="start">
-                        ▶ Bot起動
-                    </button>
-                </form>
-
-                <form action="/admin" method="POST">
-                    <input type="hidden" name="pin" value="${escapeHtml(ADMIN_PIN)}">
-                    <input type="hidden" name="action" value="bot-stop">
-
-                    <button class="stop">
-                        ■ Bot停止
-                    </button>
-                </form>
-
-            </div>
-
-            <p id="botLastError" class="error"></p>
-
-            <small>
-                Botを停止してもWeb管理パネルは停止しません。
-            </small>
-        </div>
-
-        <div class="card">
-            <h3>📊 基本ステータス</h3>
-
-            <div class="grid">
-
-                <div class="stat">
-                    <strong>オンライン状態</strong>
-                    <span id="onlineStatusLabel">-</span>
-                </div>
-
-                <div class="stat">
-                    <strong>表示ステータス</strong>
-                    <span id="activityText">-</span>
-                </div>
-
-                <div class="stat">
-                    <strong>Ping</strong>
-                    <span id="ping">0</span> ms
-                </div>
-
-                <div class="stat">
-                    <strong>稼働時間</strong>
-                    <span id="uptimeText">-</span>
-                </div>
-
-                <div class="stat">
-                    <strong>サーバー数</strong>
-                    <span id="guildCount">0</span>
-                </div>
-
-                <div class="stat">
-                    <strong>ユーザー数</strong>
-                    <span id="userCount">0</span>
-                </div>
-
-                <div class="stat">
-                    <strong>送信メッセージ</strong>
-                    <span id="totalSentMessages">0</span>
-                </div>
-
-                <div class="stat">
-                    <strong>受信メッセージ</strong>
-                    <span id="totalReceivedMessages">0</span>
-                </div>
-
-                <div class="stat">
-                    <strong>コマンド実行数</strong>
-                    <span id="totalCommandsExecuted">0</span>
-                </div>
-
-                <div class="stat">
-                    <strong>メモリ使用量</strong>
-                    <span id="rssMB">0</span> MB
-                </div>
-
-            </div>
-        </div>
-
-        <div class="card">
-            <h3>💻 リアルタイムログ</h3>
-            <div id="logs" class="logs">読み込み中...</div>
-        </div>
-
-        <div class="card">
-            <h3>🎮 ステータス変更</h3>
-
-            <form action="/admin" method="POST">
-                <input type="hidden" name="pin" value="${escapeHtml(ADMIN_PIN)}">
-
-                <input
-                    type="text"
-                    name="newActivity"
-                    placeholder="新しいステータス"
-                    required
-                >
-
-                <button class="blue">ステータス変更</button>
-            </form>
-
-            <div class="btns">
-
-                ${['online', 'idle', 'dnd'].map((status, i) => `
-                    <form action="/admin" method="POST">
-                        <input type="hidden" name="pin" value="${escapeHtml(ADMIN_PIN)}">
-                        <input type="hidden" name="newOnlineStatus" value="${status}">
-
-                        <button class="${['start', 'yellow', 'stop'][i]}">
-                            ${['🟢 オンライン', '🌙 退席中', '⛔ 取り込み中'][i]}
-                        </button>
-                    </form>
-                `).join('')}
-
-            </div>
-        </div>
-
-        <p>
-            <a href="/" style="color:#aaa;">ログアウト</a>
-        </p>
-
-        <script>
-            async function updateStats() {
-                try {
-                    const response = await fetch(
-                        '/api/stats?pin=${encodeURIComponent(ADMIN_PIN)}'
-                    );
-
-                    if (!response.ok) return;
-
-                    const data = await response.json();
-
-                    for (const key in data) {
-                        const element = document.getElementById(key);
-
-                        if (
-                            element &&
-                            key !== 'logs' &&
-                            key !== 'discordConnected' &&
-                            key !== 'botState' &&
-                            key !== 'botLastError'
-                        ) {
-                            element.textContent = data[key];
-                        }
-                    }
-
-                    document.getElementById('botState').textContent =
-                        data.botState === 'running'
-                            ? '🟢 起動中'
-                            : data.botState === 'starting'
-                                ? '🟡 起動中...'
-                                : data.botState === 'stopping'
-                                    ? '🟠 停止処理中'
-                                    : '⚫ 停止中';
-
-                    document.getElementById('discordConnected').textContent =
-                        data.discordConnected
-                            ? '🟢 接続中'
-                            : '⚫ 未接続';
-
-                    document.getElementById('botLastError').textContent =
-                        data.botLastError || '';
-
-                    document.getElementById('logs').textContent =
-                        data.logs || 'ログなし';
-
-                } catch (error) {
-                    console.error(error);
-                }
-            }
-
-            updateStats();
-            setInterval(updateStats, 2000);
-        </script>
-
-    </body>
-    </html>
+</body>
+</html>
     `);
 });
 
-// ==============================
-// HTMLエスケープ
-// ==============================
-
-function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, char => ({
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;'
-    })[char]);
-}
-
-// ==============================
+// ======================================
 // Webサーバー起動
-// ==============================
+// ======================================
 
 app.listen(port, () => {
-    console.log(`Web管理パネル起動: ${port}`);
+    console.log(`Webサーバー起動 (Port: ${port})`);
 });
 
-// ==============================
-// 初回Bot起動
-// ==============================
+// ======================================
+// Bot自動起動
+// ======================================
 
 startBot().catch(error => {
-    console.error('初回Bot起動エラー:', error);
+    console.error(
+        '初回Bot起動エラー:',
+        error.message || error
+    );
 });
