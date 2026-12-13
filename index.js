@@ -1,7 +1,6 @@
 const {
     Client,
     GatewayIntentBits,
-    Options,
     REST,
     Routes,
     SlashCommandBuilder,
@@ -15,8 +14,8 @@ const messages = require('./messages');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-// コマンドを更新したいときだけ REGISTER_COMMANDS=true にすると起動が速くなります
 const REGISTER_COMMANDS = process.env.REGISTER_COMMANDS === 'true';
+const bootStartTime = Date.now();
 
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
@@ -50,19 +49,7 @@ const client = new Client({
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent
-    ],
-    // 起動とメモリを軽くするため不要なキャッシュを最小化
-    makeCache: Options.cacheWithLimits({
-        ...Options.DefaultMakeCacheSettings,
-        MessageManager: 50,
-        ReactionManager: 0,
-        GuildEmojiManager: 0,
-        GuildStickerManager: 0,
-        GuildScheduledEventManager: 0,
-        StageInstanceManager: 0,
-        VoiceStateManager: 0,
-        PresenceManager: 0
-    })
+    ]
 });
 
 let botState = 'stopped';
@@ -125,6 +112,10 @@ console.error = (...args) => {
     originalError(...args);
     addLog('ERROR', args);
 };
+
+function elapsedFromBoot() {
+    return `${((Date.now() - bootStartTime) / 1000).toFixed(2)}秒`;
+}
 
 // ======================================
 // 起動時間
@@ -332,7 +323,7 @@ async function registerSlashCommands(botUserId) {
         { body: commands }
     );
     hasRegisteredCommandsOnce = true;
-    console.log('スラッシュコマンド登録完了！');
+    console.log(`スラッシュコマンド登録完了（起動から ${elapsedFromBoot()}）`);
 }
 
 // ======================================
@@ -353,6 +344,8 @@ async function startBot() {
     stopRequested = false;
     botState = 'starting';
     botLastError = '';
+
+    console.log(`Discordログイン開始（起動から ${elapsedFromBoot()}）`);
 
     const promise = client.login(DISCORD_TOKEN);
     loginPromise = promise;
@@ -427,7 +420,7 @@ client.on('clientReady', async () => {
     botStartedAt = Date.now();
     botLastError = '';
 
-    console.log(`${client.user.tag} がログインしました！`);
+    console.log(`${client.user.tag} がログインしました！（起動から ${elapsedFromBoot()}）`);
 
     client.user.setPresence({
         activities: [{
@@ -437,7 +430,6 @@ client.on('clientReady', async () => {
         status: currentOnlineStatus
     });
 
-    // 初回起動時または REGISTER_COMMANDS=true のときだけコマンド登録を実行
     if (REGISTER_COMMANDS || !hasRegisteredCommandsOnce) {
         registerSlashCommands(client.user.id).catch(error => {
             console.error('コマンド登録エラー:', error);
@@ -445,7 +437,6 @@ client.on('clientReady', async () => {
     }
 });
 
-// 互換性のため旧イベント名でも発火できるようにする
 client.on('ready', () => {
     client.emit('clientReady');
 });
@@ -1250,9 +1241,12 @@ client.on('shardDisconnect', () => {
 // ======================================
 
 app.listen(PORT, () => {
-    console.log(`Webサーバー起動: ${PORT}`);
+    console.log(`Webサーバー起動: ${PORT}（起動から ${elapsedFromBoot()}）`);
 });
 
 startBot().catch(error => {
     console.error('Bot起動エラー:', error);
 });
+```[cite: 2]
+
+動かしてみて、ログの `起動から ○○秒` がどの行で大きく増えているか教えてもらえれば、さらにピンポイントで原因を絞れます！
