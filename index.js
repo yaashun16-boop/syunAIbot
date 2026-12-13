@@ -1247,6 +1247,3 @@ app.listen(PORT, () => {
 startBot().catch(error => {
     console.error('Bot起動エラー:', error);
 });
-```[cite: 2]
-
-動かしてみて、ログの `起動から ○○秒` がどの行で大きく増えているか教えてもらえれば、さらにピンポイントで原因を絞れます！
