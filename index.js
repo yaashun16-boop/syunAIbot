@@ -148,17 +148,8 @@ function safeCompare(a, b) {
     return crypto.timingSafeEqual(first, second);
 }
 
+
 function createSessionToken() {
-    const expires = Date.now() + SESSION_MAX_AGE;
-
-    const signature = crypto
-        .createHmac('sha256', SESSION_SECRET)
-        .update(String(expires))
-        .digest('hex');
-
-    return `${expires}.${signature}`;
-}
-
     const expires = Date.now() + SESSION_MAX_AGE;
 
     const signature = crypto
@@ -178,6 +169,19 @@ function getCookie(req, name) {
 
         const key = item.slice(0, index).trim();
         const value = item.slice(index + 1).trim();
+
+        if (key === name) {
+            try {
+                return decodeURIComponent(value);
+            } catch {
+                return null;
+            }
+        }
+    }
+
+    return null;
+}
+
 
         if (key === name) {
             try {
