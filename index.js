@@ -172,16 +172,16 @@ function getCookie(req, name) {
 
         if (key === name) {
             try {
-                return decodeURIComponent(value);
-            } catch {
-                return null;
-            }
-        }
-    }
+      
+function getCookie(req, name) {
+    const cookies = (req.headers.cookie || '').split(';');
 
-    return null;
-}
+    for (const item of cookies) {
+        const index = item.indexOf('=');
+        if (index < 0) continue;
 
+        const key = item.slice(0, index).trim();
+        const value = item.slice(index + 1).trim();
 
         if (key === name) {
             try {
@@ -203,6 +203,7 @@ function verifySession(req) {
     if (parts.length !== 2) return false;
 
     const [expires, signature] = parts;
+
 
     if (!/^\d+$/.test(expires)) return false;
     if (Number(expires) < Date.now()) return false;
