@@ -1,4 +1,3 @@
-
 const {
     Client,
     GatewayIntentBits,
@@ -21,38 +20,22 @@ const bootStartTime = Date.now();
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 
-// ======================================
-// 環境変数
-// ======================================
-
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
+const ADMIN_PIN = process.env.ADMIN_PIN;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 
-// Discord OAuth2（ユーザー名入力だけでは本人確認できないため、公式ログインを使用）
-const DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID;
-const DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET;
-const DISCORD_REDIRECT_URI = process.env.DISCORD_REDIRECT_URI;
-const ADMIN_DISCORD_ID = '1577985916780159056';
-const oauthStates = new Map();
-const oauthUsers = new Map();
-
-if (!DISCORD_TOKEN) {
-    throw new Error('DISCORD_TOKEN が設定されていません。');
-}
-
-
+if (!DISCORD_TOKEN) throw new Error('DISCORD_TOKEN が設定されていません。');
+if (!ADMIN_PIN) throw new Error('ADMIN_PIN が設定されていません。');
 if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
     throw new Error('SESSION_SECRET は32文字以上で設定してください。');
 }
-
-// ======================================
-// Bot管理変数
-// ======================================
 
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildPresences,
         GatewayIntentBits.MessageContent
     ]
 });
@@ -62,9 +45,31 @@ let botLastError = '';
 let botStartedAt = null;
 let loginPromise = null;
 let hasRegisteredCommandsOnce = false;
+let discordApiPing = null;
+let discordApiPingCheckedAt = 0;
+
+async function refreshDiscordApiPing() {
+    if (!client.isReady()) {
+        discordApiPing = null;
+        return;
+    }
+
+    const started = Date.now();
+
+    try {
+        await client.rest.get(Routes.user());
+        discordApiPing = Date.now() - started;
+    } catch (error) {
+        discordApiPing = null;
+        console.error('Discord REST API ping測定エラー:', error.message);
+    }
+
+    discordApiPingCheckedAt = Date.now();
+}
 
 let currentActivityText = 'みんなとおしゃべり中☆';
 let currentActivityType = ActivityType.Playing;
+let currentActivityTypeName = 'Playing';
 let currentOnlineStatus = 'online';
 
 const channelSettings = new Map();
@@ -77,10 +82,6 @@ const stats = {
 };
 
 const logs = [];
-
-// ======================================
-// ログ
-// ======================================
 
 const originalLog = console.log;
 const originalError = console.error;
@@ -102,9 +103,7 @@ function addLog(type, args) {
 
     logs.unshift(`[${time}] [${type}] ${message}`);
 
-    if (logs.length > 100) {
-        logs.pop();
-    }
+    if (logs.length > 100) logs.pop();
 }
 
 console.log = (...args) => {
@@ -121,15 +120,8 @@ function elapsedFromBoot() {
     return `${((Date.now() - bootStartTime) / 1000).toFixed(2)}秒`;
 }
 
-// ======================================
-// 起動時間
-// ======================================
-
 function getUptimeSeconds() {
-    if (!botStartedAt || !client.isReady()) {
-        return 0;
-    }
-
+    if (!botStartedAt || !client.isReady()) return 0;
     return Math.floor((Date.now() - botStartedAt) / 1000);
 }
 
@@ -142,9 +134,7 @@ function formatUptime(seconds) {
     return `${days}日 ${hours}時間 ${minutes}分 ${remainingSeconds}秒`;
 }
 
-// ======================================
 // PIN認証
-// ======================================
 
 const SESSION_MAX_AGE = 12 * 60 * 60 * 1000;
 
@@ -152,11 +142,20 @@ function safeCompare(a, b) {
     const first = Buffer.from(String(a));
     const second = Buffer.from(String(b));
 
-    if (first.length !== second.length) {
-        return false;
-    }
+    if (first.length !== second.length) return false;
 
     return crypto.timingSafeEqual(first, second);
+}
+
+function createSessionToken() {
+    const expires = Date.now() + SESSION_MAX_AGE;
+
+    const signature = crypto
+        .createHmac('sha256', SESSION_SECRET)
+        .update(String(expires))
+        .digest('hex');
+
+    return `${expires}.${signature}`;
 }
 
 function getCookie(req, name) {
@@ -164,7 +163,6 @@ function getCookie(req, name) {
 
     for (const item of cookies) {
         const index = item.indexOf('=');
-
         if (index < 0) continue;
 
         const key = item.slice(0, index).trim();
@@ -182,38 +180,55 @@ function getCookie(req, name) {
     return null;
 }
 
-function createDiscordSession(user) {
-    const expires = Date.now() + SESSION_MAX_AGE;
-    const payload = `${user.id}.${expires}`;
-    const signature = crypto.createHmac('sha256', SESSION_SECRET)
-        .update(payload).digest('hex');
-    return `${payload}.${signature}`;
-}
+function verifySession(req) {
+    const token = getCookie(req, 'admin_session');
+    if (!token) return false;
 
-function getDiscordAdmin(req) {
-    const token = getCookie(req, 'discord_admin');
-    if (!token) return null;
     const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const [userId, expires, signature] = parts;
-    if (!/^\d+$/.test(userId) || !/^\d+$/.test(expires) || Number(expires) < Date.now()) return null;
-    const expected = crypto.createHmac('sha256', SESSION_SECRET)
-        .update(`${userId}.${expires}`).digest('hex');
-    if (!safeCompare(signature, expected)) return null;
-    if (userId !== ADMIN_DISCORD_ID) return null;
-    return oauthUsers.get(userId) || { id: userId, username: 'Discordユーザー' };
+    if (parts.length !== 2) return false;
+
+    const [expires, signature] = parts;
+
+    if (!/^\d+$/.test(expires)) return false;
+    if (Number(expires) < Date.now()) return false;
+
+    const expected = crypto
+        .createHmac('sha256', SESSION_SECRET)
+        .update(expires)
+        .digest('hex');
+
+    return safeCompare(signature, expected);
 }
 
 function requireAdmin(req, res, next) {
-    if (!getDiscordAdmin(req)) {
-        return res.status(401).json({ error: 'ログインしてください' });
+    if (!verifySession(req)) {
+        return res.status(401).json({
+            error: 'ログインしてください'
+        });
     }
+
     next();
 }
 
-// ======================================
+function setSessionCookie(res) {
+    const secure = process.env.NODE_ENV === 'production';
+
+    res.setHeader(
+        'Set-Cookie',
+        `admin_session=${encodeURIComponent(createSessionToken())}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${SESSION_MAX_AGE / 1000}${secure ? '; Secure' : ''}`
+    );
+}
+
+function clearSessionCookie(res) {
+    const secure = process.env.NODE_ENV === 'production';
+
+    res.setHeader(
+        'Set-Cookie',
+        `admin_session=; HttpOnly; Path=/; SameSite=Strict; Max-Age=0${secure ? '; Secure' : ''}`
+    );
+}
+
 // スラッシュコマンド
-// ======================================
 
 const commands = [
     new SlashCommandBuilder()
@@ -290,17 +305,18 @@ const commands = [
 
 async function registerSlashCommands(botUserId) {
     const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
+
     await rest.put(
         Routes.applicationCommands(botUserId),
         { body: commands }
     );
+
     hasRegisteredCommandsOnce = true;
+
     console.log(`スラッシュコマンド登録完了（起動から ${elapsedFromBoot()}）`);
 }
 
-// ======================================
 // Bot起動
-// ======================================
 
 async function startBot() {
     if (client.isReady()) {
@@ -323,17 +339,12 @@ async function startBot() {
 
     try {
         await promise;
-
-
         botState = client.isReady() ? 'running' : 'starting';
-
     } catch (error) {
         botState = 'stopped';
         botStartedAt = null;
         botLastError = error.message || String(error);
-
         throw error;
-
     } finally {
         if (loginPromise === promise) {
             loginPromise = null;
@@ -341,14 +352,14 @@ async function startBot() {
     }
 }
 
-// ======================================
 // Discord Ready
-// ======================================
 
-client.on('clientReady', async () => {
+async function onBotReady() {
     botState = 'running';
     botStartedAt = Date.now();
     botLastError = '';
+
+    refreshDiscordApiPing();
 
     console.log(`${client.user.tag} がログインしました！（起動から ${elapsedFromBoot()}）`);
 
@@ -365,11 +376,18 @@ client.on('clientReady', async () => {
             console.error('コマンド登録エラー:', error);
         });
     }
-});
+}
 
-client.on('ready', () => {
-    client.emit('clientReady');
-});
+client.on('ready', onBotReady);
+
+setInterval(() => {
+    if (
+        client.isReady() &&
+        Date.now() - discordApiPingCheckedAt >= 30000
+    ) {
+        refreshDiscordApiPing();
+    }
+}, 5000).unref();
 
 client.on('guildCreate', guild => {
     stats.totalAuthCount++;
@@ -380,9 +398,7 @@ client.on('guildDelete', guild => {
     console.log(`サーバーから退出: ${guild.name}`);
 });
 
-// ======================================
 // スラッシュコマンド処理
-// ======================================
 
 client.on('interactionCreate', async interaction => {
     if (!interaction.isChatInputCommand()) return;
@@ -421,7 +437,6 @@ client.on('interactionCreate', async interaction => {
             await interaction.reply(
                 `自動返信を設定したよ！確率: ${probability}%`
             );
-
         }
 
         else if (commandName === '確率変えよー') {
@@ -481,11 +496,15 @@ client.on('interactionCreate', async interaction => {
             };
 
             currentActivityText = text;
-            currentActivityType = types[type] || ActivityType.Playing;
 
-            if (status) {
-                currentOnlineStatus = status;
-            }
+            currentActivityTypeName =
+                Object.prototype.hasOwnProperty.call(types, type)
+                    ? type
+                    : 'Playing';
+
+            currentActivityType = types[currentActivityTypeName];
+
+            if (status) currentOnlineStatus = status;
 
             client.user.setPresence({
                 activities: [{
@@ -510,9 +529,7 @@ client.on('interactionCreate', async interaction => {
     }
 });
 
-// ======================================
 // ランダム返信
-// ======================================
 
 client.on('messageCreate', async message => {
     if (!client.isReady()) return;
@@ -542,7 +559,6 @@ client.on('messageCreate', async message => {
     }
 
     if (!shouldReply) return;
-
     if (!Array.isArray(messages) || messages.length === 0) return;
 
     const reply = messages[
@@ -559,13 +575,10 @@ client.on('messageCreate', async message => {
         console.error('返信エラー:', error);
     }
 });
-
-// ======================================
 // ログイン画面
-// ======================================
 
 app.get('/', (req, res) => {
-    if (getDiscordAdmin(req)) {
+    if (verifySession(req)) {
         return res.redirect('/dashboard');
     }
 
@@ -575,7 +588,7 @@ app.get('/', (req, res) => {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AIしゅん ダッシュボードログイン</title>
+<title>AIしゅん ログイン</title>
 <style>
 body {
     background:#1e1e1e;
@@ -611,125 +624,210 @@ button {
     font-weight:bold;
     cursor:pointer;
 }
-.discord-login {
-    display:block;background:#5865f2;color:white;text-decoration:none;
-    padding:13px;border-radius:7px;font-weight:bold;margin:14px 0;
-}
-.hint {font-size:12px;color:#aaa;line-height:1.6;}
-hr {border:0;border-top:1px solid #555;margin:20px 0;}
 </style>
 </head>
 <body>
 <div class="box">
-<h2>🔒 AIしゅんダッシュボード</h2>
-<p>AIしゅんダッシュボードにログイン</p>
-<a href="/auth/discord" class="discord-login">Discordでログインしてダッシュボードを開く</a>
-<p class="hint">※ Discord公式認証を使用します。管理者ID <strong>1577985916780159056</strong> のアカウントのみログインできます。</p>
+<h2>🔒 AIしゅん管理パネル</h2>
+<p>管理用PINを入力してください</p>
+<form action="/login" method="POST">
+<input type="password" name="pin"
+placeholder="PINコード" required>
+<button type="submit">ログイン</button>
+</form>
 </div>
 </body>
 </html>
     `);
 });
 
-// ======================================
-// Discord OAuth2 ログイン
-// ======================================
+// ログイン処理
 
-app.get('/auth/discord', (req, res) => {
-    if (!DISCORD_CLIENT_ID || !DISCORD_CLIENT_SECRET || !DISCORD_REDIRECT_URI) {
-        return res.status(503).send('Discord OAuth2環境変数が未設定です。');
+app.post('/login', (req, res) => {
+    const pin = String(req.body.pin || '');
+
+    if (!safeCompare(pin, ADMIN_PIN)) {
+        return res.status(401).send(`
+            <h2>PINが違います。</h2>
+            <a href="/">戻る</a>
+        `);
     }
 
-    const state = crypto.randomBytes(24).toString('hex');
-    oauthStates.set(state, Date.now() + 10 * 60 * 1000);
+    const secure = process.env.NODE_ENV === 'production';
 
-    const authorizeUrl = new URL('https://discord.com/oauth2/authorize');
-    authorizeUrl.searchParams.set('client_id', DISCORD_CLIENT_ID);
-    authorizeUrl.searchParams.set('response_type', 'code');
-    authorizeUrl.searchParams.set('redirect_uri', DISCORD_REDIRECT_URI);
-    authorizeUrl.searchParams.set('scope', 'identify');
-    authorizeUrl.searchParams.set('state', state);
+    res.setHeader(
+        'Set-Cookie',
+        `admin_session=${encodeURIComponent(createSessionToken())}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${SESSION_MAX_AGE / 1000}${secure ? '; Secure' : ''}`
+    );
 
-    res.redirect(authorizeUrl.toString());
+    res.redirect('/dashboard');
 });
 
-app.get('/auth/discord/callback', async (req, res) => {
-    try {
-        const { code, state, error } = req.query;
-
-        if (error) {
-            return res.status(400).send('Discordログインがキャンセルされました。');
-        }
-
-        const stateExpires = oauthStates.get(String(state));
-        oauthStates.delete(String(state));
-
-        if (!stateExpires || stateExpires < Date.now() || typeof code !== 'string') {
-            return res.status(400).send('認証状態が無効です。もう一度ログインしてください。');
-        }
-
-        const tokenResponse = await fetch('https://discord.com/api/oauth2/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-                client_id: DISCORD_CLIENT_ID,
-                client_secret: DISCORD_CLIENT_SECRET,
-                grant_type: 'authorization_code',
-                code,
-                redirect_uri: DISCORD_REDIRECT_URI
-            })
-        });
-
-        const tokenData = await tokenResponse.json();
-        if (!tokenResponse.ok || !tokenData.access_token) {
-            throw new Error('Discordアクセストークンを取得できませんでした。');
-        }
-
-        const userResponse = await fetch('https://discord.com/api/users/@me', {
-            headers: { Authorization: `Bearer ${tokenData.access_token}` }
-        });
-        const user = await userResponse.json();
-
-        if (!userResponse.ok || !user.id) {
-            throw new Error('Discordユーザー情報を取得できませんでした。');
-        }
-
-        if (user.id !== ADMIN_DISCORD_ID) {
-            return res.status(403).send('このDiscordアカウントは管理者として登録されていません。');
-        }
-
-        oauthUsers.set(user.id, {
-            id: user.id,
-            username: user.global_name || user.username,
-            avatar: user.avatar
-        });
-
-        const secure = process.env.NODE_ENV === 'production';
-        res.setHeader('Set-Cookie',
-            `discord_admin=${encodeURIComponent(createDiscordSession(user))}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_MAX_AGE / 1000}${secure ? '; Secure' : ''}`);
-        res.redirect('/dashboard');
-    } catch (error) {
-        console.error('Discord OAuth2エラー:', error);
-        res.status(500).send('Discordログインに失敗しました。環境変数とRedirect URIを確認してください。');
-    }
-});
-
-// ======================================
 // ログアウト
-// ======================================
 
 app.post('/logout', (req, res) => {
-    const secure = process.env.NODE_ENV === 'production';
-    res.append('Set-Cookie',
-        `discord_admin=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`);
+    clearSessionCookie(res);
     res.redirect('/');
 });
 
-// ======================================
-// 統計API・サーバー一覧API
-// ======================================
+// サーバー詳細API
 
-app.get('/api/stats', requireAdmin, (req, res) => {
+app.get('/api/guilds/:guildId/details', requireAdmin, async (req, res) => {
+    try {
+        if (!client.isReady()) {
+            return res.status(503).json({
+                error: 'Bot未接続です。'
+            });
+        }
+
+        const guild = client.guilds.cache.get(req.params.guildId);
+
+        if (!guild) {
+            return res.status(404).json({
+                error: 'サーバーが見つかりません。'
+            });
+        }
+
+        const channels = [...guild.channels.cache.values()];
+        const members = [...guild.members.cache.values()];
+        const botMember = await guild.members.fetch(client.user.id);
+        const channelTypes = require('discord.js').ChannelType;
+
+        const textCount = channels.filter(c =>
+            [
+                channelTypes.GuildText,
+                channelTypes.GuildAnnouncement,
+                channelTypes.GuildForum,
+                channelTypes.GuildMedia
+            ].includes(c.type)
+        ).length;
+
+        const voiceCount = channels.filter(c =>
+            [
+                channelTypes.GuildVoice,
+                channelTypes.GuildStageVoice
+            ].includes(c.type)
+        ).length;
+
+        const categoryCount = channels.filter(
+            c => c.type === channelTypes.GuildCategory
+        ).length;
+
+        const threadCount = channels.filter(
+            c => c.isThread?.()
+        ).length;
+
+        const onlineCached = members.filter(
+            m => m.presence && m.presence.status !== 'offline'
+        ).length;
+
+        const botCount = members.filter(m => m.user.bot).length;
+
+        const widgetSettings =
+            await guild.fetchWidgetSettings().catch(() => null);
+
+        const widget =
+            await guild.fetchWidget().catch(() => null);
+
+        res.setHeader('Cache-Control', 'no-store');
+
+        res.json({
+            guild: {
+                id: guild.id,
+                name: guild.name,
+                ownerId: guild.ownerId
+            },
+
+            statuses: [
+                { label: 'メンバー数', value: guild.memberCount ?? members.length },
+                { label: 'オンライン人数（キャッシュ）', value: onlineCached },
+                { label: 'Bot人数（キャッシュ）', value: botCount },
+                { label: '人間の人数（キャッシュ）', value: members.length - botCount },
+                { label: 'ロール数', value: guild.roles.cache.size },
+                { label: 'チャンネル総数', value: channels.length },
+                { label: 'テキスト系チャンネル', value: textCount },
+                { label: 'ボイス系チャンネル', value: voiceCount },
+                { label: 'カテゴリー数', value: categoryCount },
+                { label: 'スレッド数', value: threadCount },
+                { label: 'カスタム絵文字数', value: guild.emojis.cache.size },
+                { label: 'スタンプ数', value: guild.stickers.cache.size },
+                { label: 'サーバーブーストレベル', value: guild.premiumTier },
+                { label: 'ブースト数', value: guild.premiumSubscriptionCount ?? '取得不可' },
+                { label: '認証レベル', value: guild.verificationLevel },
+                { label: '不適切なコンテンツフィルター', value: guild.explicitContentFilter },
+                { label: '2段階認証要件', value: guild.mfaLevel },
+                { label: 'サーバー言語', value: guild.preferredLocale },
+                { label: 'カスタム招待コード', value: guild.vanityURLCode || '未設定' },
+                { label: 'AFKチャンネル', value: guild.afkChannel?.name || '未設定' },
+                { label: 'システムチャンネル', value: guild.systemChannel?.name || '未設定' },
+                { label: 'ルールチャンネル', value: guild.rulesChannel?.name || '未設定' },
+                { label: 'コミュニティ更新チャンネル', value: guild.publicUpdatesChannel?.name || '未設定' },
+                { label: 'サーバー作成日', value: guild.createdAt.toLocaleDateString('ja-JP') },
+                { label: '最大メンバー数', value: guild.maximumMembers ?? '取得不可' },
+                { label: 'サーバー機能数', value: guild.features.length },
+                { label: 'サーバー説明', value: guild.description || '未設定' }
+            ],
+
+            ownerId: guild.ownerId,
+
+            widgetSettings: widgetSettings
+                ? {
+                    enabled: widgetSettings.enabled,
+                    channelId: widgetSettings.channelId || null
+                }
+                : null,
+
+            widgetJson: widget ? {
+                id: widget.id,
+                name: widget.name,
+                instant_invite: widget.instantInvite || null,
+
+                channels: [...widget.channels.values()].map(c => ({
+                    id: c.id,
+                    name: c.name,
+                    position: c.position
+                })),
+
+                members: [...widget.members.values()].map(m => ({
+                    id: m.id,
+                    username: m.username,
+                    status: m.status
+                }))
+            } : null,
+
+            widgetJsonUrl:
+                `https://discord.com/api/guilds/${guild.id}/widget.json`,
+
+            botRoles: botMember.roles.cache
+                .filter(role => role.id !== guild.id)
+                .map(role => ({
+                    id: role.id,
+                    name: role.name,
+                    color: role.hexColor,
+                    position: role.position,
+                    permissions: role.permissions.toArray()
+                }))
+        });
+
+    } catch (error) {
+        console.error('サーバー詳細取得エラー:', error);
+
+        res.status(500).json({
+            error: 'サーバー詳細を取得できませんでした。'
+        });
+    }
+});
+
+// 統計API・サーバー一覧API
+
+app.get('/api/stats', requireAdmin, async (req, res) => {
+    if (
+        client.isReady() &&
+        Date.now() - discordApiPingCheckedAt >= 30000
+    ) {
+        await refreshDiscordApiPing();
+    }
+
     const memory = process.memoryUsage();
 
     const guilds = client.isReady()
@@ -748,12 +846,16 @@ app.get('/api/stats', requireAdmin, (req, res) => {
         botLastError,
 
         ping: client.isReady() ? client.ws.ping : 0,
+        gatewayPing: client.isReady() ? client.ws.ping : null,
+        discordApiPing,
+        gatewayStatus: client.isReady() ? '接続中' : '切断中',
 
         uptimeSeconds: getUptimeSeconds(),
         uptimeText: formatUptime(getUptimeSeconds()),
 
         onlineStatus: currentOnlineStatus,
         activityText: currentActivityText,
+        activityType: currentActivityTypeName,
 
         totalSentMessages: stats.totalSentMessages,
         totalReceivedMessages: stats.totalReceivedMessages,
@@ -761,14 +863,19 @@ app.get('/api/stats', requireAdmin, (req, res) => {
         totalAuthCount: stats.totalAuthCount,
 
         guildCount: guilds.length,
+
         userCount: guilds.reduce(
             (total, guild) => total + guild.memberCount,
             0
         ),
 
         guilds,
-        adminUser: getDiscordAdmin(req)?.username || '未ログイン',
-        botUsername: client.isReady() ? client.user.tag : '未接続',
+
+        adminUser: 'PINログイン',
+
+        botUsername: client.isReady()
+            ? client.user.tag
+            : '未接続',
 
         rssMB: (memory.rss / 1024 / 1024).toFixed(2),
 
@@ -778,9 +885,7 @@ app.get('/api/stats', requireAdmin, (req, res) => {
     });
 });
 
-// ======================================
 // 管理パネル操作
-// ======================================
 
 app.post('/admin', requireAdmin, async (req, res) => {
     const action = req.body.action;
@@ -790,12 +895,34 @@ app.post('/admin', requireAdmin, async (req, res) => {
             await startBot();
         }
 
-
         if (
             typeof req.body.newActivity === 'string' &&
             req.body.newActivity.trim()
         ) {
-            currentActivityText = req.body.newActivity.trim().slice(0, 128);
+            currentActivityText =
+                req.body.newActivity.trim().slice(0, 128);
+        }
+
+        const activityTypes = {
+            Playing: ActivityType.Playing,
+            Watching: ActivityType.Watching,
+            Listening: ActivityType.Listening,
+            Competing: ActivityType.Competing
+        };
+
+        if (
+            typeof req.body.newActivityType === 'string' &&
+            Object.prototype.hasOwnProperty.call(
+                activityTypes,
+                req.body.newActivityType
+            )
+        ) {
+            currentActivityTypeName = req.body.newActivityType;
+            currentActivityType = activityTypes[currentActivityTypeName];
+
+            console.log(
+                `アクティビティ種類を変更: ${currentActivityTypeName}`
+            );
         }
 
         if (
@@ -823,11 +950,7 @@ app.post('/admin', requireAdmin, async (req, res) => {
     res.redirect('/dashboard');
 });
 
-// ======================================
-// 管理パネル
-// ======================================
-
-app.get('/admin', requireAdmin, (req, res) => res.redirect('/dashboard'));
+// 管理ダッシュボード画面
 
 app.get('/dashboard', requireAdmin, (req, res) => {
     res.send(`
@@ -836,370 +959,233 @@ app.get('/dashboard', requireAdmin, (req, res) => {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AIしゅん 管理パネル</title>
-
+<title>AIしゅん 管理ダッシュボード</title>
 <style>
 body {
-    font-family:sans-serif;
     background:#1e1e1e;
-    color:white;
-    padding:20px;
-    max-width:850px;
-    margin:auto;
+    color:#fff;
+    font-family:sans-serif;
+    margin:0;
+    padding:16px;
 }
-h1 { color:#00ff7f; }
-h3 {
-    color:#00ff7f;
-    border-bottom:1px solid #444;
-    padding-bottom:8px;
+.header {
+    display:flex;
+    flex-wrap:wrap;
+    justify-content:space-between;
+    align-items:center;
+    gap:10px;
+    margin-bottom:16px;
 }
 .card {
     background:#2c2f33;
-    padding:20px;
     border-radius:10px;
-    margin-bottom:18px;
+    padding:16px;
+    margin-bottom:16px;
 }
 .grid {
     display:grid;
-    grid-template-columns:repeat(auto-fit,minmax(180px,1fr));
+    grid-template-columns:repeat(auto-fit, minmax(180px, 1fr));
     gap:10px;
-}
-.stat {
-    background:#23272a;
-    padding:12px;
-    border-radius:7px;
-    margin-bottom:8px;
-    overflow-wrap:anywhere;
-}
-
-.stat strong {
-    display:block;
-    color:#aaa;
-    font-size:12px;
-    margin-bottom:5px;
-}
-.stat span { font-weight:bold; }
-button {
-    padding:11px;
-    border:0;
-    border-radius:6px;
-    cursor:pointer;
-    font-weight:bold;
-}
-.btn-start { background:#00ff7f; color:black; }
-.btn-danger { background:#ff4500; color:white; }
-.btn-blue { background:#5865f2; color:white; }
-.btn-gray { background:#555; color:white; }
-.btn-yellow { background:#ffd700; color:black; }
-.btn-group {
-    display:flex;
-    gap:8px;
-    flex-wrap:wrap;
-    margin-top:12px;
-}
-.btn-group form { flex:1; min-width:100px; }
-.btn-group button { width:100%; }
-input {
-    padding:10px;
-    border:0;
-    border-radius:6px;
-    min-width:0;
 }
 .server {
     background:#23272a;
     border-radius:8px;
-    padding:13px;
-    margin-bottom:10px;
-    overflow-wrap:anywhere;
+    padding:10px;
+    margin-top:8px;
 }
-.server-name {
-    color:#00ff7f;
-    font-weight:bold;
-    font-size:16px;
-}
-.server-info {
-    color:#bbb;
-    font-size:13px;
-    margin-top:5px;
-}
-.console {
-    background:black;
-    color:#00ff7f;
-    font-family:monospace;
-    white-space:pre-wrap;
-    overflow-wrap:anywhere;
-    padding:12px;
+.server-name { font-weight:bold; }
+.server-info { font-size:13px; color:#ccc; }
+button, select, input {
+    padding:8px 12px;
     border-radius:6px;
-    height:180px;
-    overflow-y:auto;
+    border:0;
+    font-size:14px;
+}
+button {
+    background:#00ff7f;
+    color:#111;
+    font-weight:bold;
+    cursor:pointer;
+}
+pre {
+    background:#111;
+    color:#0f0;
+    padding:10px;
+    border-radius:8px;
+    overflow:auto;
+    max-height:260px;
     font-size:12px;
 }
-.small {
-    color:#aaa;
-    font-size:12px;
-}
-.logout {
-    width:100%;
-    background:#555;
-    color:white;
-}
+body.mobile-mode { padding:8px; font-size:14px; }
+body.mobile-mode .grid { grid-template-columns:1fr; }
 </style>
 </head>
-
 <body>
 
-<h1>🤖 AIしゅん 管理パネル</h1>
-<p class="small">Discord認証対応 / <a href="/" style="color:#00ff7f;">ログイン画面</a></p>
-<p class="small">⚡ 自動更新は設定から切り替えできます。</p>
-<p class="small">ログインユーザー: <strong id="adminUser">確認中...</strong> | Bot: <strong id="botUsername">未接続</strong></p>
-
-<div class="card">
-<h3>🤖 Bot管理</h3>
-
-<div class="grid">
-    <div class="stat">
-        <strong>Bot状態</strong>
-        <span id="botState">確認中...</span>
+<div class="header">
+    <h2>🤖 AIしゅん 管理ダッシュボード</h2>
+    <div>
+        <button type="button" id="mobileModeToggle">📱 スマホモード：OFF</button>
+        <select id="themeSelect">
+            <option value="dark">ダーク</option>
+            <option value="light">ライト</option>
+        </select>
+        <label><input type="checkbox" id="autoRefresh" checked> 自動更新</label>
+        <form action="/logout" method="POST" style="display:inline;">
+            <button type="submit" style="background:#ff5555;color:#fff;">ログアウト</button>
+        </form>
     </div>
-    <div class="stat">
-        <strong>Discord接続</strong>
-        <span id="discordConnected">確認中...</span>
-    </div>
-</div>
-
-<div class="btn-group">
-<form action="/admin" method="POST">
-<input type="hidden" name="action" value="bot-start">
-<button class="btn-start">▶ Bot起動</button>
-</form>
-
-</div>
-
-<p id="botLastError" style="color:#ff7777;"></p>
-<p class="small">Botはサーバー起動時に自動で起動します。</p>
 </div>
 
 <div class="card">
-<h3>📊 基本ステータス</h3>
-
-<div class="grid">
-    <div class="stat">
-        <strong>起動時間</strong>
-        <span id="uptimeText">0日 0時間 0分 0秒</span>
+    <h3>ステータス</h3>
+    <div class="grid">
+        <div>Bot状態: <strong id="botState">-</strong></div>
+        <div>接続: <strong id="gatewayStatus">-</strong></div>
+        <div>ユーザー名: <strong id="botUsername">-</strong></div>
+        <div>Ping (WS): <strong id="gatewayPing">-</strong></div>
+        <div>Ping (API): <strong id="discordApiPing">-</strong></div>
+        <div>起動時間: <strong id="uptimeText">-</strong></div>
+        <div>サーバー数: <strong id="guildCount">-</strong></div>
+        <div>総メンバー数: <strong id="userCount">-</strong></div>
+        <div>送信数: <strong id="totalSentMessages">-</strong></div>
+        <div>受信数: <strong id="totalReceivedMessages">-</strong></div>
+        <div>コマンド実行: <strong id="totalCommandsExecuted">-</strong></div>
+        <div>メモリ(RSS): <strong id="rssMB">-</strong></div>
     </div>
-    <div class="stat">
-        <strong>応答速度</strong>
-        <span id="ping">0 ms</span>
-    </div>
-    <div class="stat">
-        <strong>オンライン状態</strong>
-        <span id="onlineStatus">未接続</span>
-    </div>
-    <div class="stat">
-        <strong>表示ステータス</strong>
-        <span id="activityText">---</span>
-    </div>
-    <div class="stat">
-        <strong>導入サーバー数</strong>
-        <span id="guildCount">0</span>
-    </div>
-    <div class="stat">
-        <strong>合計ユーザー数</strong>
-        <span id="userCount">0</span>
-    </div>
-    <div class="stat">
-        <strong>送信メッセージ数</strong>
-        <span id="totalSentMessages">0</span>
-    </div>
-    <div class="stat">
-        <strong>受信メッセージ数</strong>
-        <span id="totalReceivedMessages">0</span>
-    </div>
-    <div class="stat">
-        <strong>実行コマンド数</strong>
-        <span id="totalCommandsExecuted">0</span>
-    </div>
-    <div class="stat">
-        <strong>メモリ使用量</strong>
-        <span id="rssMB">0 MB</span>
-    </div>
-</div>
+    <div id="botLastError" style="color:#ff7777;margin-top:8px;"></div>
 </div>
 
 <div class="card">
-<h3>🏰 導入サーバー一覧</h3>
-
-<p>
-導入サーバー：
-<strong id="serverCount">0</strong>
-</p>
-
-<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
-<input id="serverSearch" type="search" placeholder="サーバー名・IDで検索" style="flex:1;min-width:180px;">
-<select id="serverSelect" style="padding:10px;border-radius:6px;min-width:180px;">
-<option value="">導入サーバーを選択</option>
-</select>
-</div>
-<p id="selectedServerInfo" class="small">サーバーを選択すると詳細を表示します。</p>
-<div id="serverList">
-サーバー情報を読み込んでいます...
-</div>
-</div>
-
-<div class="card">
-<h3>🧰 便利設定</h3>
-<div class="grid">
-  <div class="stat"><strong>自動更新</strong><label><input id="autoRefresh" type="checkbox" checked> 1秒ごとに更新</label></div>
-  <div class="stat"><strong>表示テーマ</strong><select id="themeSelect" style="width:100%;padding:8px;"><option value="dark">ダーク</option><option value="light">ライト</option></select></div>
-</div>
-<p class="small">自動更新とテーマはこのブラウザ内だけに適用されます。</p>
+    <h3>操作パネル</h3>
+    <form action="/admin" method="POST" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <input type="text" name="newActivity" placeholder="新しいステータス文字">
+        <select name="newActivityType">
+            <option value="Playing">プレイ中</option>
+            <option value="Watching">視聴中</option>
+            <option value="Listening">再生中</option>
+            <option value="Competing">参戦中</option>
+        </select>
+        <select name="newOnlineStatus">
+            <option value="online">オンライン</option>
+            <option value="idle">退席中</option>
+            <option value="dnd">取り込み中</option>
+            <option value="invisible">オフライン表示</option>
+        </select>
+        <button type="submit" name="action" value="update-presence">ステータス更新</button>
+        <button type="submit" name="action" value="bot-start">Bot起動</button>
+    </form>
 </div>
 
 <div class="card">
-<h3>🎮 Botステータス変更</h3>
-
-<form action="/admin" method="POST"
-style="display:flex;gap:8px;flex-wrap:wrap;">
-<input type="text"
-name="newActivity"
-placeholder="表示する文字"
-maxlength="128"
-required
-style="flex:1;">
-<button class="btn-blue">文字を変更</button>
-</form>
-
-<div class="btn-group">
-
-<form action="/admin" method="POST">
-<input type="hidden" name="newOnlineStatus" value="online">
-<button class="btn-start">🟢 オンライン</button>
-</form>
-
-<form action="/admin" method="POST">
-<input type="hidden" name="newOnlineStatus" value="idle">
-<button class="btn-yellow">🌙 退席中</button>
-</form>
-
-<form action="/admin" method="POST">
-<input type="hidden" name="newOnlineStatus" value="dnd">
-<button class="btn-danger">⛔ 取り込み中</button>
-</form>
-
-<form action="/admin" method="POST">
-<input type="hidden" name="newOnlineStatus" value="invisible">
-<button class="btn-gray">⚫ オフライン表示</button>
-</form>
-
-</div>
+    <h3>導入サーバー</h3>
+    <input type="text" id="serverSearch" placeholder="サーバー名またはIDで検索" style="width:260px;margin-bottom:8px;">
+    <select id="serverSelect" style="margin-bottom:8px;">
+        <option value="">詳細を表示するサーバーを選択</option>
+    </select>
+    <div id="selectedServerInfo" class="server-info">サーバーを選択すると詳細を表示します。</div>
+    <div id="serverDetails" style="margin-top:8px;"></div>
+    <div id="serverList"></div>
 </div>
 
 <div class="card">
-<h3>💻 リアルタイムログ</h3>
-<div id="logs" class="console">ログを読み込んでいます...</div>
-</div>
-
-<div class="card">
-<form action="/logout" method="POST">
-<button class="logout">ログアウト</button>
-</form>
+    <h3>ログ（最新30件）</h3>
+    <pre id="logs"></pre>
 </div>
 
 <script>
-const statusNames = {
-    running: '🟢 起動中',
-    starting: '🟡 起動処理中',
-    stopped: '⚫ 停止中'
-};
-
-const onlineNames = {
-    online: '🟢 オンライン',
-    idle: '🌙 退席中',
-    dnd: '⛔ 取り込み中',
-    invisible: '⚫ オフライン表示'
-};
+let loadedDetailGuildId = '';
 
 function setText(id, value) {
-    const element = document.getElementById(id);
-    if (element) element.textContent = value ?? '';
+    const el = document.getElementById(id);
+    if (el) el.textContent = value ?? '-';
+}
+
+async function loadGuildDetails(guildId) {
+    const detailBox = document.getElementById('serverDetails');
+    if (!guildId) {
+        loadedDetailGuildId = '';
+        detailBox.textContent = '';
+        return;
+    }
+
+    loadedDetailGuildId = guildId;
+    detailBox.textContent = '詳細を読み込み中...';
+
+    try {
+        const res = await fetch('/api/guilds/' + encodeURIComponent(guildId) + '/details');
+        if (!res.ok) {
+            detailBox.textContent = '詳細を取得できませんでした。';
+            return;
+        }
+        const data = await res.json();
+        detailBox.innerHTML = '';
+
+        if (Array.isArray(data.statuses)) {
+            const list = document.createElement('div');
+            list.className = 'grid';
+            data.statuses.forEach(item => {
+                const div = document.createElement('div');
+                div.className = 'server-info';
+                div.textContent = item.label + ': ' + item.value;
+                list.appendChild(div);
+            });
+            detailBox.appendChild(list);
+        }
+    } catch (error) {
+        console.error('詳細取得エラー:', error);
+        detailBox.textContent = '詳細取得エラーが発生しました。';
+    }
 }
 
 async function updateStats() {
     try {
-        const response = await fetch('/api/stats', {
-            cache: 'no-store',
-            credentials: 'same-origin'
-        });
-
-        if (response.status === 401) {
-            location.href = '/';
+        const res = await fetch('/api/stats');
+        if (res.status === 401) {
+            window.location.href = '/';
             return;
         }
+        const data = await res.json();
 
-        if (!response.ok) return;
-
-        const data = await response.json();
-
-        setText('adminUser', data.adminUser);
+        setText('botState', data.botState);
+        setText('gatewayStatus', data.gatewayStatus);
         setText('botUsername', data.botUsername);
-        setText('botState',
-            statusNames[data.botState] || data.botState);
-
-        setText('discordConnected',
-            data.discordConnected ? '🟢 接続中' : '⚫ 未接続');
-
-        setText('botLastError',
-            data.botLastError ? 'エラー: ' + data.botLastError : '');
-
+        setText('gatewayPing', data.gatewayPing !== null ? data.gatewayPing + ' ms' : '-');
+        setText('discordApiPing', data.discordApiPing !== null ? data.discordApiPing + ' ms' : '-');
         setText('uptimeText', data.uptimeText);
-        setText('ping', data.ping + ' ms');
-        setText('onlineStatus',
-            onlineNames[data.onlineStatus] || data.onlineStatus);
-
-        setText('activityText', data.activityText);
         setText('guildCount', data.guildCount);
         setText('userCount', data.userCount);
-
         setText('totalSentMessages', data.totalSentMessages);
         setText('totalReceivedMessages', data.totalReceivedMessages);
         setText('totalCommandsExecuted', data.totalCommandsExecuted);
-
         setText('rssMB', data.rssMB + ' MB');
+        setText('botLastError', data.botLastError ? '最新エラー: ' + data.botLastError : '');
 
-        // サーバー一覧
-        const guilds = Array.isArray(data.guilds)
-            ? data.guilds
-            : [];
+        const guilds = Array.isArray(data.guilds) ? data.guilds : [];
+        const serverSelect = document.getElementById('serverSelect');
+        const currentSelected = serverSelect.value;
 
-        setText('serverCount', guilds.length);
+        serverSelect.innerHTML = '<option value="">詳細を表示するサーバーを選択</option>';
+        guilds.forEach(guild => {
+            const opt = document.createElement('option');
+            opt.value = guild.id;
+            opt.textContent = guild.name + ' (' + guild.memberCount + '人)';
+            serverSelect.appendChild(opt);
+        });
+        if (guilds.some(g => g.id === currentSelected)) {
+            serverSelect.value = currentSelected;
+        }
 
         const serverList = document.getElementById('serverList');
-        const serverSelect = document.getElementById('serverSelect');
-        const previousSelection = serverSelect.value;
-        serverSelect.replaceChildren();
-        const defaultOption = document.createElement('option');
-        defaultOption.value = '';
-        defaultOption.textContent = '導入サーバーを選択';
-        serverSelect.appendChild(defaultOption);
-        guilds.forEach(guild => {
-            const option = document.createElement('option');
-            option.value = guild.id;
-            option.textContent = guild.name;
-            serverSelect.appendChild(option);
-        });
-        serverSelect.value = previousSelection;
-        serverList.replaceChildren();
+        serverList.innerHTML = '';
 
-        if (!data.discordConnected) {
-            serverList.textContent =
-                'Discordに接続できないためサーバー一覧を取得できません。';
-        } else if (guilds.length === 0) {
-            serverList.textContent =
-                '導入サーバーはありません。';
+        if (guilds.length === 0) {
+            serverList.textContent = '導入サーバーがありません。';
         } else {
             const keyword = (document.getElementById('serverSearch').value || '').toLowerCase();
             const visibleGuilds = guilds.filter(guild =>
                 (guild.name + ' ' + guild.id).toLowerCase().includes(keyword));
+
             visibleGuilds.forEach(guild => {
                 const card = document.createElement('div');
                 card.className = 'server';
@@ -1223,6 +1209,9 @@ async function updateStats() {
         }
 
         const selectedGuild = guilds.find(guild => guild.id === serverSelect.value);
+        if (selectedGuild && loadedDetailGuildId !== selectedGuild.id) loadGuildDetails(selectedGuild.id);
+        if (!selectedGuild) loadGuildDetails('');
+
         setText('selectedServerInfo', selectedGuild
             ? '選択中: ' + selectedGuild.name + ' / ID: ' + selectedGuild.id + ' / メンバー: ' + selectedGuild.memberCount + '人'
             : 'サーバーを選択すると詳細を表示します。');
@@ -1238,22 +1227,59 @@ async function updateStats() {
     }
 }
 
+// スマホモード切り替え（ブラウザに設定を保存）
+const mobileModeToggle = document.getElementById('mobileModeToggle');
+
+function setMobileMode(enabled) {
+    document.body.classList.toggle('mobile-mode', enabled);
+    mobileModeToggle.textContent = enabled
+        ? '📱 スマホモード：ON（通常表示に戻す）'
+        : '📱 スマホモード：OFF';
+
+    mobileModeToggle.setAttribute('aria-pressed', String(enabled));
+
+    try {
+        localStorage.setItem('aiShunMobileMode', enabled ? 'on' : 'off');
+    } catch (error) {
+        console.warn('スマホモード設定を保存できませんでした:', error);
+    }
+}
+
+let savedMobileMode = false;
+
+try {
+    savedMobileMode = localStorage.getItem('aiShunMobileMode') === 'on';
+} catch (error) {
+    savedMobileMode = false;
+}
+
+setMobileMode(savedMobileMode);
+
+mobileModeToggle.addEventListener('click', () => {
+    setMobileMode(!document.body.classList.contains('mobile-mode'));
+});
+
 let refreshTimer = setInterval(updateStats, 1000);
 updateStats();
 
 document.getElementById('autoRefresh').addEventListener('change', event => {
     clearInterval(refreshTimer);
+
     if (event.target.checked) {
         refreshTimer = setInterval(updateStats, 1000);
         updateStats();
     }
 });
+
 document.getElementById('serverSearch').addEventListener('input', updateStats);
 document.getElementById('serverSelect').addEventListener('change', updateStats);
+
 document.getElementById('themeSelect').addEventListener('change', event => {
     const light = event.target.value === 'light';
+
     document.body.style.background = light ? '#f2f3f5' : '#1e1e1e';
     document.body.style.color = light ? '#202225' : '#fff';
+
     document.querySelectorAll('.card').forEach(card => {
         card.style.background = light ? '#fff' : '#2c2f33';
         card.style.color = light ? '#202225' : '#fff';
