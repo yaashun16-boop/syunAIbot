@@ -1,3 +1,4 @@
+
 const {
     Client,
     GatewayIntentBits,
@@ -158,6 +159,16 @@ function createSessionToken() {
     return `${expires}.${signature}`;
 }
 
+    const expires = Date.now() + SESSION_MAX_AGE;
+
+    const signature = crypto
+        .createHmac('sha256', SESSION_SECRET)
+        .update(String(expires))
+        .digest('hex');
+
+    return `${expires}.${signature}`;
+}
+
 function getCookie(req, name) {
     const cookies = (req.headers.cookie || '').split(';');
 
@@ -298,9 +309,14 @@ const commands = [
                     { name: 'オンライン', value: 'online' },
                     { name: '退席中', value: 'idle' },
                     { name: '取り込み中', value: 'dnd' },
-                    { name: 'オフライン表示', value: 'invisible' }
-                )
+
+        .addChoices(
+            { name: 'オンライン', value: 'online' },
+            { name: '退席中', value: 'idle' },
+            { name: '取り込み中', value: 'dnd' },
+            { name: 'オフライン表示', value: 'invisible' }
         )
+)
 ].map(command => command.toJSON());
 
 async function registerSlashCommands(botUserId) {
@@ -450,6 +466,8 @@ client.on('interactionCreate', async interaction => {
                 probability
             });
 
+            });
+
             await interaction.reply(
                 `返信確率を ${probability}% に変更したよ！`
             );
@@ -577,6 +595,7 @@ client.on('messageCreate', async message => {
         console.error('返信エラー:', error);
     }
 });
+
 // ログイン画面
 
 app.get('/', (req, res) => {
@@ -598,6 +617,12 @@ body {
     font-family:sans-serif;
     display:flex;
     justify-content:center;
+</style>
+</head>
+</html>
+`);
+});
+
     align-items:center;
     min-height:100vh;
     margin:0;
@@ -748,6 +773,7 @@ app.get('/api/guilds/:guildId/details', requireAdmin, async (req, res) => {
                 { label: 'ロール数', value: guild.roles.cache.size },
                 { label: 'チャンネル総数', value: channels.length },
                 { label: 'テキスト系チャンネル', value: textCount },
+
                 { label: 'ボイス系チャンネル', value: voiceCount },
                 { label: 'カテゴリー数', value: categoryCount },
                 { label: 'スレッド数', value: threadCount },
@@ -898,6 +924,8 @@ app.post('/admin', requireAdmin, async (req, res) => {
         }
 
         if (
+
+        if (
             typeof req.body.newActivity === 'string' &&
             req.body.newActivity.trim()
         ) {
@@ -920,11 +948,8 @@ app.post('/admin', requireAdmin, async (req, res) => {
             )
         ) {
             currentActivityTypeName = req.body.newActivityType;
-            currentActivityType = activityTypes[currentActivityTypeName];
-
-            console.log(
-                `アクティビティ種類を変更: ${currentActivityTypeName}`
-            );
+            currentActivityType =
+                activityTypes[currentActivityTypeName];
         }
 
         if (
@@ -951,103 +976,199 @@ app.post('/admin', requireAdmin, async (req, res) => {
 
     res.redirect('/dashboard');
 });
-        } else {
-            const keyword = (document.getElementById('serverSearch').value || '').toLowerCase();
-            const visibleGuilds = guilds.filter(guild =>
-                (guild.name + ' ' + guild.id).toLowerCase().includes(keyword));
 
-            visibleGuilds.forEach(guild => {
-                const card = document.createElement('div');
-                card.className = 'server';
+// ダッシュボード表示
+app.get('/dashboard', requireAdmin, (req, res) => {
+    res.send(`
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIしゅん 管理ダッシュボード</title>
+<style>
+body {
+    background: #1e1e1e;
+    color: white;
+    font-family: sans-serif;
+    padding: 20px;
+    margin: 0;
+}
+.card {
+    background: #2c2f33;
+    padding: 20px;
+    border-radius: 12px;
+    margin-bottom: 15px;
+}
+button {
+    padding: 12px 18px;
+    border: 0;
+    border-radius: 7px;
+    cursor: pointer;
+    margin: 5px;
+    font-weight: bold;
+}
+.start {
+    background: #00ff7f;
+}
+.logout {
+    background: #ff5555;
+    color: white;
+}
+input, select {
+    padding: 10px;
+    border-radius: 6px;
+    margin: 5px;
+}
+</style>
+</head>
+<body>
 
-                const name = document.createElement('div');
-                name.className = 'server-name';
-                name.textContent = '🏰 ' + guild.name;
+<h1>🤖 AIしゅん管理パネル</h1>
 
-                const id = document.createElement('div');
-                id.className = 'server-info';
-                id.textContent = 'ID: ' + guild.id;
+<div class="card">
+    <h2>Bot管理</h2>
+    <p>Botの起動状態を管理できます。</p>
 
-                const members = document.createElement('div');
-                members.className = 'server-info';
-                members.textContent =
-                    '👥 メンバー数: ' + guild.memberCount + '人';
+    <form action="/admin" method="POST">
+        <button class="start" name="action"
+            value="bot-start">Bot起動</button>
+    </form>
+</div>
 
-                card.append(name, id, members);
-                serverList.appendChild(card);
-            });
+<div class="card">
+    <h2>Bot情報</h2>
+    <div id="botInfo">読み込み中...</div>
+</div>
+
+<div class="card">
+    <h2>サーバー一覧</h2>
+    <input id="serverSearch"
+        placeholder="サーバー検索">
+    <select id="serverSelect">
+        <option value="">サーバーを選択</option>
+    </select>
+    <div id="serverList"></div>
+</div>
+
+<div class="card">
+    <h2>ステータス変更</h2>
+    <form action="/admin" method="POST">
+        <input name="newActivity"
+            placeholder="表示する内容" maxlength="128">
+
+        <select name="newActivityType">
+            <option value="Playing">プレイ中</option>
+            <option value="Watching">視聴中</option>
+            <option value="Listening">再生中</option>
+            <option value="Competing">参戦中</option>
+        </select>
+
+        <select name="newOnlineStatus">
+            <option value="online">オンライン</option>
+            <option value="idle">退席中</option>
+            <option value="dnd">取り込み中</option>
+            <option value="invisible">オフライン表示</option>
+        </select>
+
+        <button class="start" type="submit">
+            変更する
+        </button>
+    </form>
+</div>
+
+<div class="card">
+    <h2>ログ</h2>
+    <pre id="logs">読み込み中...</pre>
+</div>
+
+<form action="/logout" method="POST">
+    <button class="logout" type="submit">
+        ログアウト
+    </button>
+</form>
+
+<script>
+async function updateStats() {
+    try {
+        const response = await fetch('/api/stats');
+
+        if (!response.ok) {
+            throw new Error('情報取得失敗');
         }
 
-        const selectedGuild = guilds.find(guild => guild.id === serverSelect.value);
-        if (selectedGuild && loadedDetailGuildId !== selectedGuild.id) loadGuildDetails(selectedGuild.id);
-        if (!selectedGuild) loadGuildDetails('');
+        const data = await response.json();
 
-        setText('selectedServerInfo', selectedGuild
-            ? '選択中: ' + selectedGuild.name + ' / ID: ' + selectedGuild.id + ' / メンバー: ' + selectedGuild.memberCount + '人'
-            : 'サーバーを選択すると詳細を表示します。');
+        document.getElementById('botInfo').textContent =
+            '状態: ' + data.botState +
+            ' / Bot: ' + data.botUsername +
+            ' / サーバー数: ' + data.guildCount +
+            ' / Ping: ' + data.ping + 'ms';
 
-        // ログ
-        const logBox = document.getElementById('logs');
-        logBox.textContent = Array.isArray(data.logs)
-            ? data.logs.join('\\n')
-            : '';
+        document.getElementById('logs').textContent =
+            Array.isArray(data.logs)
+                ? data.logs.join('\n')
+                : '';
+
+        const select = document.getElementById('serverSelect');
+        const previous = select.value;
+
+        const keyword =
+            document.getElementById('serverSearch')
+                .value.toLowerCase();
+
+        const guilds = Array.isArray(data.guilds)
+            ? data.guilds
+            : [];
+
+        select.innerHTML =
+            '<option value="">サーバーを選択</option>';
+
+        document.getElementById('serverList').innerHTML = '';
+
+        guilds.forEach(guild => {
+            if (
+                !(guild.name + ' ' + guild.id)
+                    .toLowerCase().includes(keyword)
+            ) return;
+
+            const option = document.createElement('option');
+            option.value = guild.id;
+            option.textContent = guild.name;
+            select.appendChild(option);
+
+            const card = document.createElement('div');
+            card.textContent =
+                guild.name + ' / ' + guild.memberCount + '人';
+
+            document.getElementById('serverList')
+                .appendChild(card);
+        });
+
+        if (guilds.some(g => g.id === previous)) {
+            select.value = previous;
+        }
 
     } catch (error) {
         console.error('更新エラー:', error);
     }
 }
 
-// スマホモード切り替え（ブラウザに設定を保存）
-const mobileModeToggle = document.getElementById('mobileModeToggle');
+document.getElementById('serverSearch')
+    .addEventListener('input', updateStats);
 
-function setMobileMode(enabled) {
-    document.body.classList.toggle('mobile-mode', enabled);
-    mobileModeToggle.textContent = enabled
-        ? '📱 スマホモード：ON（通常表示に戻す）'
-        : '📱 スマホモード：OFF';
+document.getElementById('serverSelect')
+    .addEventListener('change', updateStats);
 
-    mobileModeToggle.setAttribute('aria-pressed', String(enabled));
-
-    try {
-        localStorage.setItem('aiShunMobileMode', enabled ? 'on' : 'off');
-    } catch (error) {
-        console.warn('スマホモード設定を保存できませんでした:', error);
-    }
-}
-
-let savedMobileMode = false;
-
-try {
-    savedMobileMode = localStorage.getItem('aiShunMobileMode') === 'on';
-} catch (error) {
-    savedMobileMode = false;
-}
-
-setMobileMode(savedMobileMode);
-
-mobileModeToggle.addEventListener('click', () => {
-    setMobileMode(!document.body.classList.contains('mobile-mode'));
-});
-
-let refreshTimer = setInterval(updateStats, 1000);
 updateStats();
+setInterval(updateStats, 5000);
+</script>
 
-document.getElementById('autoRefresh').addEventListener('change', event => {
-    clearInterval(refreshTimer);
-
-    if (event.target.checked) {
-        refreshTimer = setInterval(updateStats, 1000);
-        updateStats();
-    }
+</body>
+</html>
+    `);
 });
 
-document.getElementById('serverSearch').addEventListener('input', updateStats);
-document.getElementById('serverSelect').addEventListener('change', updateStats);
-
-document.getElementById('themeSelect').addEventListener('change', event => {
-    const light = event.target.value === 'light';
-
-    document.body.style.background = light ? '#f2f3f5' : '#1e1e1e';
     document.body.style.color = light ? '#202225' : '#fff';
 
     document.querySelectorAll('.card').forEach(card => {
@@ -1067,7 +1188,7 @@ document.getElementById('themeSelect').addEventListener('change', event => {
 // ======================================
 
 app.get('/ping', (req, res) => {
-    res.status(200).send('OK');
+    res.status(200).send('AIしゅんとwebサーバーは稼働してますwebサーバーポート${port}');
 });
 
 // ======================================
