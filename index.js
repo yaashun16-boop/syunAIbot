@@ -1188,7 +1188,7 @@ setInterval(updateStats, 5000);
 // ======================================
 
 app.get('/ping', (req, res) => {
-    res.status(200).send('AIしゅんとwebサーバーは稼働してますwebサーバーポート${port}');
+    res.status(200).send('AIしゅんとwebサーバーは稼働してますwebサーバーポート${PORT}');
 });
 
 // ======================================
