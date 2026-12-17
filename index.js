@@ -818,6 +818,54 @@ app.get('/api/guilds/:guildId/details', requireAdmin, async (req, res) => {
     }
 });
 
+// widget.json 取得API（サーバーIDを指定してJSONを取得）
+
+app.get('/api/guilds/:guildId/widget.json', requireAdmin, async (req, res) => {
+    try {
+        const guildId = String(req.params.guildId || '').trim();
+        if (!/^\d+$/.test(guildId)) {
+            return res.status(400).json({ error: 'サーバーIDが不正です。' });
+        }
+
+        const guild = client.isReady() ? client.guilds.cache.get(guildId) : null;
+        if (guild) {
+            const widget = await guild.fetchWidget().catch(() => null);
+            if (widget) {
+                res.setHeader('Cache-Control', 'no-store');
+                return res.json({
+                    id: widget.id,
+                    name: widget.name,
+                    instant_invite: widget.instantInvite || null,
+                    channels: [...widget.channels.values()].map(c => ({
+                        id: c.id,
+                        name: c.name,
+                        position: c.position
+                    })),
+                    members: [...widget.members.values()].map(m => ({
+                        id: m.id,
+                        username: m.username,
+                        status: m.status
+                    }))
+                });
+            }
+        }
+
+        // フォールバック：Discord公開APIから直接 widget.json を取得
+        const response = await fetch(`https://discord.com/api/guilds/${guildId}/widget.json`);
+        if (!response.ok) {
+            return res.status(response.status).json({
+                error: 'widget.json を取得できませんでした（サーバーウィジェットが無効の可能性があります）。'
+            });
+        }
+        const data = await response.json();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(data);
+    } catch (error) {
+        console.error('widget.json取得エラー:', error);
+        res.status(500).json({ error: 'widget.json の取得中にエラーが発生しました。' });
+    }
+});
+
 // 統計API・サーバー一覧API
 
 app.get('/api/stats', requireAdmin, async (req, res) => {
@@ -1132,6 +1180,42 @@ async function loadGuildDetails(guildId) {
             });
             detailBox.appendChild(list);
         }
+
+        const widgetSection = document.createElement('div');
+        widgetSection.style.marginTop = '12px';
+
+        const widgetTitle = document.createElement('h4');
+        widgetTitle.textContent = 'widget.json';
+        widgetTitle.style.margin = '8px 0 6px';
+        widgetSection.appendChild(widgetTitle);
+
+        if (data.widgetJsonUrl) {
+            const link = document.createElement('a');
+            link.href = data.widgetJsonUrl;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = 'Discord公式 widget.json を開く';
+            link.style.color = '#00ff7f';
+            link.style.marginRight = '12px';
+            widgetSection.appendChild(link);
+        }
+
+        const apiLink = document.createElement('a');
+        apiLink.href = '/api/guilds/' + encodeURIComponent(guildId) + '/widget.json';
+        apiLink.target = '_blank';
+        apiLink.rel = 'noopener noreferrer';
+        apiLink.textContent = '管理API経由で widget.json を取得';
+        apiLink.style.color = '#00d2ff';
+        widgetSection.appendChild(apiLink);
+
+        const widgetPre = document.createElement('pre');
+        widgetPre.style.marginTop = '8px';
+        widgetPre.textContent = data.widgetJson
+            ? JSON.stringify(data.widgetJson, null, 2)
+            : 'ウィジェットが無効か、取得できませんでした。';
+        widgetSection.appendChild(widgetPre);
+
+        detailBox.appendChild(widgetSection);
     } catch (error) {
         console.error('詳細取得エラー:', error);
         detailBox.textContent = '詳細取得エラーが発生しました。';
