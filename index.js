@@ -204,7 +204,6 @@ function verifySession(req) {
 
     const [expires, signature] = parts;
 
-
     if (!/^\d+$/.test(expires)) return false;
     if (Number(expires) < Date.now()) return false;
 
