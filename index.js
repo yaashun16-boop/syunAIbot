@@ -300,7 +300,15 @@ const commands = [
                     { name: '取り込み中', value: 'dnd' },
                     { name: 'オフライン表示', value: 'invisible' }
                 )
-        )
+        ),
+
+    new SlashCommandBuilder()
+        .setName('help')
+        .setDescription('使えるコマンドの一覧を表示'),
+
+    new SlashCommandBuilder()
+        .setName('ping')
+        .setDescription('Botの応答速度（Ping）を確認')
 ].map(command => command.toJSON());
 
 async function registerSlashCommands(botUserId) {
@@ -515,6 +523,70 @@ client.on('interactionCreate', async interaction => {
             });
 
             await interaction.reply('ステータスを変更したよ！');
+        }
+
+        else if (commandName === 'help') {
+            const embed = new EmbedBuilder()
+                .setColor(0x00ff7f)
+                .setTitle('📖 コマンド一覧')
+                .setDescription('AIしゅんで使えるスラッシュコマンドだよ！')
+                .addFields(
+                    {
+                        name: '/ここで話す',
+                        value: '指定したチャンネルで自動返信を有効化するよ（メンションなし・確率・チャンネル指定可能）',
+                        inline: false
+                    },
+                    {
+                        name: '/ここで話さない',
+                        value: 'このチャンネルでの自動返信を停止するよ',
+                        inline: false
+                    },
+                    {
+                        name: '/確率変えよー',
+                        value: 'このチャンネルの返信確率を 1〜100% で変更するよ',
+                        inline: false
+                    },
+                    {
+                        name: '/今どんなかんじ',
+                        value: 'Botの応答速度・起動時間・導入サーバー数・総送信数を表示するよ',
+                        inline: false
+                    },
+                    {
+                        name: '/ステータス',
+                        value: 'Botのアクティビティ内容・種類・オンライン状態を変更するよ',
+                        inline: false
+                    },
+                    {
+                        name: '/ping',
+                        value: 'Botの応答速度（WebSocket Ping / API Ping）を確認するよ',
+                        inline: false
+                    },
+                    {
+                        name: '/help',
+                        value: 'このコマンド一覧を表示するよ',
+                        inline: false
+                    }
+                );
+
+            await interaction.reply({ embeds: [embed] });
+        }
+
+        else if (commandName === 'ping') {
+            const wsPing = client.ws.ping;
+            const started = Date.now();
+            await interaction.reply('🏓 計測中...');
+            const roundTrip = Date.now() - started;
+
+            const embed = new EmbedBuilder()
+                .setColor(0x00ff7f)
+                .setTitle('🏓 Pong!')
+                .addFields(
+                    { name: '往復遅延 (Round-Trip)', value: `${roundTrip} ms`, inline: true },
+                    { name: 'WebSocket Ping', value: `${wsPing} ms`, inline: true },
+                    { name: 'Discord API Ping', value: discordApiPing !== null ? `${discordApiPing} ms` : '未計測', inline: true }
+                );
+
+            await interaction.editReply({ content: '', embeds: [embed] });
         }
 
     } catch (error) {
