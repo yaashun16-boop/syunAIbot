@@ -5,7 +5,8 @@ const {
     Routes,
     SlashCommandBuilder,
     EmbedBuilder,
-    ActivityType
+    ActivityType,
+    PermissionFlagsBits
 } = require('discord.js');
 
 const express = require('express');
@@ -73,6 +74,7 @@ let currentActivityTypeName = 'Playing';
 let currentOnlineStatus = 'online';
 
 const channelSettings = new Map();
+const statusPanelTimers = new Map();
 
 const stats = {
     totalSentMessages: 0,
@@ -308,7 +310,12 @@ const commands = [
 
     new SlashCommandBuilder()
         .setName('ping')
-        .setDescription('Botの応答速度（Ping）を確認')
+        .setDescription('Botの応答速度（Ping）を確認'),
+
+    new SlashCommandBuilder()
+        .setName('status_panel')
+        .setDescription('【管理者専用】1秒ごとに自動更新するステータスパネルを表示')
+        .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
 ].map(command => command.toJSON());
 
 async function registerSlashCommands(botUserId) {
@@ -405,6 +412,32 @@ client.on('guildCreate', guild => {
 client.on('guildDelete', guild => {
     console.log(`サーバーから退出: ${guild.name}`);
 });
+
+function buildStatusPanelEmbed() {
+    const memory = process.memoryUsage();
+    const totalMembers = client.isReady()
+        ? client.guilds.cache.reduce((total, guild) => total + (guild.memberCount || 0), 0)
+        : 0;
+
+    return new EmbedBuilder()
+        .setColor(0x00ff7f)
+        .setTitle('📊 AIしゅん ステータスパネル（1秒更新）')
+        .addFields(
+            { name: 'Bot状態', value: String(botState), inline: true },
+            { name: '接続', value: client.isReady() ? '接続中' : '切断中', inline: true },
+            { name: 'ユーザー名', value: client.isReady() ? client.user.tag : '未接続', inline: true },
+            { name: 'Ping (WS)', value: client.isReady() ? `${client.ws.ping} ms` : '-', inline: true },
+            { name: 'Ping (API)', value: discordApiPing !== null ? `${discordApiPing} ms` : '未計測', inline: true },
+            { name: '起動時間', value: formatUptime(getUptimeSeconds()), inline: true },
+            { name: 'サーバー数', value: `${client.isReady() ? client.guilds.cache.size : 0}`, inline: true },
+            { name: '総メンバー数', value: `${totalMembers}`, inline: true },
+            { name: '送信数', value: `${stats.totalSentMessages}`, inline: true },
+            { name: '受信数', value: `${stats.totalReceivedMessages}`, inline: true },
+            { name: 'コマンド実行', value: `${stats.totalCommandsExecuted}`, inline: true },
+            { name: 'メモリ(RSS)', value: `${(memory.rss / 1024 / 1024).toFixed(2)} MB`, inline: true }
+        )
+        .setTimestamp();
+}
 
 // スラッシュコマンド処理
 
@@ -562,6 +595,11 @@ client.on('interactionCreate', async interaction => {
                         inline: false
                     },
                     {
+                        name: '/status_panel',
+                        value: '【管理者専用】1秒ごとに自動更新するステータスパネルを表示するよ',
+                        inline: false
+                    },
+                    {
                         name: '/help',
                         value: 'このコマンド一覧を表示するよ',
                         inline: false
@@ -587,6 +625,41 @@ client.on('interactionCreate', async interaction => {
                 );
 
             await interaction.editReply({ content: '', embeds: [embed] });
+        }
+
+        else if (commandName === 'status_panel') {
+            if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+                await interaction.reply({
+                    content: 'このコマンドは管理者専用です。',
+                    ephemeral: true
+                });
+                return;
+            }
+
+            // 同じチャンネルに既存の自動更新タイマーがあれば停止
+            const prevTimer = statusPanelTimers.get(channelId);
+            if (prevTimer) {
+                clearInterval(prevTimer);
+                statusPanelTimers.delete(channelId);
+            }
+
+            await interaction.reply({ embeds: [buildStatusPanelEmbed()] });
+            const panelMessage = await interaction.fetchReply();
+
+            const timer = setInterval(async () => {
+                if (!client.isReady()) return;
+                try {
+                    await panelMessage.edit({ embeds: [buildStatusPanelEmbed()] });
+                } catch (err) {
+                    clearInterval(timer);
+                    if (statusPanelTimers.get(channelId) === timer) {
+                        statusPanelTimers.delete(channelId);
+                    }
+                }
+            }, 1000);
+
+            if (timer.unref) timer.unref();
+            statusPanelTimers.set(channelId, timer);
         }
 
     } catch (error) {
