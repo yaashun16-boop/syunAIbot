@@ -75,6 +75,15 @@ let currentOnlineStatus = 'online';
 
 const channelSettings = new Map();
 const statusPanelTimers = new Map();
+const MAX_HISTORY_BARS = 60;
+const statusHistory = []; // true = 稼働中(緑), false = 停止中(赤)
+
+setInterval(() => {
+    statusHistory.push(client.isReady());
+    if (statusHistory.length > MAX_HISTORY_BARS) {
+        statusHistory.shift();
+    }
+}, 1000).unref();
 
 const stats = {
     totalSentMessages: 0,
@@ -1561,7 +1570,8 @@ app.get('/api/status_panel', async (req, res) => {
         totalSentMessages: stats.totalSentMessages,
         totalReceivedMessages: stats.totalReceivedMessages,
         totalCommandsExecuted: stats.totalCommandsExecuted,
-        rssMB: (memory.rss / 1024 / 1024).toFixed(2)
+        rssMB: (memory.rss / 1024 / 1024).toFixed(2),
+        statusHistory: statusHistory.slice(-MAX_HISTORY_BARS)
     });
 });
 
@@ -1611,11 +1621,47 @@ h2 {
     font-size:16px;
     font-weight:bold;
 }
+.uptime-box {
+    margin-bottom:16px;
+}
+.uptime-header {
+    display:flex;
+    justify-content:space-between;
+    font-size:13px;
+    color:#bbb;
+    margin-bottom:8px;
+}
+.status-bars {
+    display:flex;
+    align-items:center;
+    gap:3px;
+    height:34px;
+}
+.status-bar {
+    flex:1;
+    height:100%;
+    border-radius:3px;
+    background:#3a3e44;
+    transition:background 0.2s;
+}
+.status-bar.up {
+    background:#2ecc71;
+}
+.status-bar.down {
+    background:#e74c3c;
+}
 </style>
 </head>
 <body>
 <div class="card">
     <h2>📊 AIしゅん ステータスパネル</h2>
+    <div class="uptime-box">
+        <div class="uptime-header">
+            <span>稼働ステータス（直近60回）</span>
+            <span id="uptimePercent">稼働率: -</span>
+        </div>
+        <div class="status-bars" id="statusBars"></div>
+    </div>
     <div class="grid">
         <div class="item"><div class="label">Bot状態</div><div class="value" id="botState">-</div></div>
         <div class="item"><div class="label">接続</div><div class="value" id="gatewayStatus">-</div></div>
@@ -1655,6 +1701,29 @@ async function refreshPanel() {
         setText('totalReceivedMessages', data.totalReceivedMessages);
         setText('totalCommandsExecuted', data.totalCommandsExecuted);
         setText('rssMB', data.rssMB + ' MB');
+
+        const barsEl = document.getElementById('statusBars');
+        const history = Array.isArray(data.statusHistory) ? data.statusHistory : [];
+        const totalBars = 60;
+        if (barsEl) {
+            barsEl.innerHTML = '';
+            const padCount = Math.max(0, totalBars - history.length);
+            for (let i = 0; i < padCount; i++) {
+                const bar = document.createElement('div');
+                bar.className = 'status-bar';
+                barsEl.appendChild(bar);
+            }
+            let upCount = 0;
+            history.forEach(isUp => {
+                if (isUp) upCount++;
+                const bar = document.createElement('div');
+                bar.className = 'status-bar ' + (isUp ? 'up' : 'down');
+                bar.title = isUp ? '稼働中' : '切断中';
+                barsEl.appendChild(bar);
+            });
+            const pct = history.length > 0 ? ((upCount / history.length) * 100).toFixed(1) : '-';
+            setText('uptimePercent', history.length > 0 ? '稼働率: ' + pct + '%' : '稼働率: -');
+        }
     } catch (error) {
         console.error('更新エラー:', error);
     }
