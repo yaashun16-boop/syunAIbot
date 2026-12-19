@@ -643,8 +643,14 @@ client.on('interactionCreate', async interaction => {
                 statusPanelTimers.delete(channelId);
             }
 
-            await interaction.reply({ embeds: [buildStatusPanelEmbed()] });
-            const panelMessage = await interaction.fetchReply();
+            await interaction.reply({
+                content: 'ステータスを表示されました',
+                ephemeral: true
+            });
+
+            const panelMessage = await interaction.channel.send({
+                embeds: [buildStatusPanelEmbed()]
+            });
 
             const timer = setInterval(async () => {
                 if (!client.isReady()) return;
@@ -1524,6 +1530,143 @@ document.getElementById('themeSelect').addEventListener('change', event => {
 // ======================================
 // Webサーバー
 // ======================================
+
+// ======================================
+// ステータスパネル専用ページ (/status_panel)
+// ======================================
+
+app.get('/api/status_panel', async (req, res) => {
+    if (
+        client.isReady() &&
+        Date.now() - discordApiPingCheckedAt >= 30000
+    ) {
+        await refreshDiscordApiPing();
+    }
+
+    const memory = process.memoryUsage();
+    const totalMembers = client.isReady()
+        ? client.guilds.cache.reduce((total, guild) => total + (guild.memberCount || 0), 0)
+        : 0;
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+        botState,
+        gatewayStatus: client.isReady() ? '接続中' : '切断中',
+        botUsername: client.isReady() ? client.user.tag : '未接続',
+        gatewayPing: client.isReady() ? client.ws.ping : null,
+        discordApiPing,
+        uptimeText: formatUptime(getUptimeSeconds()),
+        guildCount: client.isReady() ? client.guilds.cache.size : 0,
+        userCount: totalMembers,
+        totalSentMessages: stats.totalSentMessages,
+        totalReceivedMessages: stats.totalReceivedMessages,
+        totalCommandsExecuted: stats.totalCommandsExecuted,
+        rssMB: (memory.rss / 1024 / 1024).toFixed(2)
+    });
+});
+
+app.get('/status_panel', (req, res) => {
+    res.send(`
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIしゅん ステータスパネル</title>
+<style>
+body {
+    background:#1e1e1e;
+    color:#fff;
+    font-family:sans-serif;
+    margin:0;
+    padding:20px;
+}
+.card {
+    background:#2c2f33;
+    border-radius:10px;
+    padding:20px;
+    max-width:720px;
+    margin:0 auto;
+}
+h2 {
+    margin-top:0;
+}
+.grid {
+    display:grid;
+    grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));
+    gap:12px;
+}
+.item {
+    background:#23272a;
+    border-radius:8px;
+    padding:12px;
+    font-size:14px;
+}
+.label {
+    color:#bbb;
+    font-size:12px;
+    margin-bottom:4px;
+}
+.value {
+    font-size:16px;
+    font-weight:bold;
+}
+</style>
+</head>
+<body>
+<div class="card">
+    <h2>📊 AIしゅん ステータスパネル</h2>
+    <div class="grid">
+        <div class="item"><div class="label">Bot状態</div><div class="value" id="botState">-</div></div>
+        <div class="item"><div class="label">接続</div><div class="value" id="gatewayStatus">-</div></div>
+        <div class="item"><div class="label">ユーザー名</div><div class="value" id="botUsername">-</div></div>
+        <div class="item"><div class="label">Ping (WS)</div><div class="value" id="gatewayPing">-</div></div>
+        <div class="item"><div class="label">Ping (API)</div><div class="value" id="discordApiPing">-</div></div>
+        <div class="item"><div class="label">起動時間</div><div class="value" id="uptimeText">-</div></div>
+        <div class="item"><div class="label">サーバー数</div><div class="value" id="guildCount">-</div></div>
+        <div class="item"><div class="label">総メンバー数</div><div class="value" id="userCount">-</div></div>
+        <div class="item"><div class="label">送信数</div><div class="value" id="totalSentMessages">-</div></div>
+        <div class="item"><div class="label">受信数</div><div class="value" id="totalReceivedMessages">-</div></div>
+        <div class="item"><div class="label">コマンド実行</div><div class="value" id="totalCommandsExecuted">-</div></div>
+        <div class="item"><div class="label">メモリ(RSS)</div><div class="value" id="rssMB">-</div></div>
+    </div>
+</div>
+<script>
+function setText(id, value) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = value ?? '-';
+}
+
+async function refreshPanel() {
+    try {
+        const res = await fetch('/api/status_panel');
+        if (!res.ok) return;
+        const data = await res.json();
+
+        setText('botState', data.botState);
+        setText('gatewayStatus', data.gatewayStatus);
+        setText('botUsername', data.botUsername);
+        setText('gatewayPing', data.gatewayPing !== null ? data.gatewayPing + ' ms' : '-');
+        setText('discordApiPing', data.discordApiPing !== null ? data.discordApiPing + ' ms' : '未計測');
+        setText('uptimeText', data.uptimeText);
+        setText('guildCount', data.guildCount);
+        setText('userCount', data.userCount);
+        setText('totalSentMessages', data.totalSentMessages);
+        setText('totalReceivedMessages', data.totalReceivedMessages);
+        setText('totalCommandsExecuted', data.totalCommandsExecuted);
+        setText('rssMB', data.rssMB + ' MB');
+    } catch (error) {
+        console.error('更新エラー:', error);
+    }
+}
+
+refreshPanel();
+setInterval(refreshPanel, 1000);
+</script>
+</body>
+</html>
+    `);
+});
 
 app.get('/ping', (req, res) => {
     res.status(200).send('OK');
